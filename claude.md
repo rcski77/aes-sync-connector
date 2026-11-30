@@ -282,7 +282,7 @@ the monitor transforms it into the ingest API payload shape before POSTing.
                      // real numeric division ID, the same one the dashboard's own direct
                      // AES fetch reads as Divisions[].DivisionId
     "courts": [{ "courtId", "name" }],  // from Pool.Courts (reflection); fallback = first match court
-    "date",         // "YYYY-MM-DD" from first scheduled match (UTC)
+    "date",         // "YYYY-MM-DD" from first scheduled match (venue clock)
     "matchFormat",  // Play.MatchDescription verbatim, e.g. "2 of 3 to 25(15)" or "3 Sets to 25" —
                      // configured per-Pool/Bracket, not per-Division or per-Match, so every match
                      // inside one pool/bracket shares the same format
@@ -351,7 +351,7 @@ through (signals a score was cleared). Single match only.
     "division": "17 Open",
     "courtId": -64759,
     "courtName": "North 14",
-    "startTime": "2025-06-28T12:30:00",   // local Eastern, no offset
+    "startTime": "2025-06-28T12:30:00",   // venue clock, no offset
     "endTime":   "2025-06-28T13:30:00",
     "team1": "Sky High 17 Elite",          // seed suffix stripped
     "team2": "COLAVOL 17 Black",
@@ -441,7 +441,7 @@ Full tournament state — dashboard upserts everything and deletes absences.
   }],
   "brackets": [{
     "division": "15 Classic",
-    "date": "2026-07-01",           // Eastern date of the root (final) match's scheduledStartTime
+    "date": "2026-07-01",           // date of the root (final) match's scheduledStartTime
     "bracketFullName": "Round 4 Championship Division",  // Bracket.CompleteFullName, unmodified
     "bracketShortName": "Gold",      // Bracket.ShortName (bare — fallback: CompleteShortName
                                       // e.g. "R4Gold" — if AES never populated ShortName)
@@ -517,9 +517,9 @@ aren't real divisional brackets) and any bracket AES hasn't seeded yet (no root 
 per the dashboard's `docs/bracket-ingest-spec.md`, added to unblock the Reports tab / bracket
 tree UI when AES's own `plays/{date}` endpoint is Cloudflare-blocked.
 
-**Time handling:** AESBridge emits UTC ISO 8601. The monitor converts to Eastern local
-time (no offset) using `zoneinfo.ZoneInfo('America/New_York')`, with a fixed -5h fallback
-if zoneinfo is unavailable.
+**Time handling:** match times are the venue's clock reading, as entered on AES's court grid. AESBridge writes them
+with no offset and the monitor passes them through unchanged (the dashboard calls the field Eastern), so the PC's time
+zone doesn't matter. Only a time carrying `Z` or an offset is converted to Eastern (`_eastern_naive`).
 
 **aesEventIdKey derivation:** AES's web API event ID string isn't stored in the local
 SchedulerFile binary — it's derived from the numeric `eventId` (or, for manually-added

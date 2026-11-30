@@ -4,6 +4,7 @@
  */
 
 using System;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -537,6 +538,10 @@ class AESBridge
 
     // ── Match ──────────────────────────────────────────────────────────────
 
+    // A match time as the file's clock reads it (the venue's local time, as entered on AES's court grid), with no
+    // offset whatever the DateTime's Kind says: an offset would make the monitor convert it.
+    static string Wall(DateTime t) => t.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+
     static string MatchJson(Match m)
     {
         // Division / play info via reflection (internal in binary)
@@ -587,8 +592,8 @@ class AESBridge
         sb.Append($"\"matchId\":      {m.MatchID}, ");
         sb.Append($"\"courtId\":      {CourtId(m)}, ");
         sb.Append($"\"courtName\":    {S(m.ScheduledCourtText)}, ");
-        sb.Append($"\"startTime\":    {S(m.ScheduledStartDateTime.ToString("o"))}, ");
-        sb.Append($"\"endTime\":      {S(m.ScheduledEndDateTime.ToString("o"))}, ");
+        sb.Append($"\"startTime\":    {S(Wall(m.ScheduledStartDateTime))}, ");
+        sb.Append($"\"endTime\":      {S(Wall(m.ScheduledEndDateTime))}, ");
         sb.Append($"\"matchLength\":  {m.MatchLength}, ");
         sb.Append($"\"team1\":        {S(T1(m))}, ");
         sb.Append($"\"team2\":        {S(T2(m))}, ");
@@ -1027,8 +1032,8 @@ class AESBridge
         sb.Append($"\"team2\":        {S(T2(m))}, ");
         sb.Append($"\"courtId\":      {CourtId(m)}, ");
         sb.Append($"\"courtName\":    {S(m.ScheduledCourtText)}, ");
-        sb.Append($"\"startTime\":    {S(m.ScheduledStartDateTime.ToString("o"))}, ");
-        sb.Append($"\"endTime\":      {S(m.ScheduledEndDateTime.ToString("o"))}, ");
+        sb.Append($"\"startTime\":    {S(Wall(m.ScheduledStartDateTime))}, ");
+        sb.Append($"\"endTime\":      {S(Wall(m.ScheduledEndDateTime))}, ");
         sb.Append($"\"outcome\":      {S(m.TypeOfOutcome.ToString())}, ");
         sb.Append($"\"decided\":      {B(m.TypeOfOutcome != Match.OutcomeType.Undecided)}, ");
         sb.Append($"\"firstTeamWon\": {B(m.FirstTeamWon)}, ");

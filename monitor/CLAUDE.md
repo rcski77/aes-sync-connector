@@ -187,12 +187,13 @@ daemon thread from startup (when the config has an endpoint, a key and the bridg
 
 ## Relay hosting: court moves (phase 4)
 
-- `match_move` commands (dashboard: `{matchId, courtId, courtName, start}`, `start` an Eastern wall-clock time
-  `yyyy-mm-ddTHH:mm`) come only while hosting: AES's live protocol has no move message. The snapshot's `capabilities`
-  list `match_move`, so the dashboard offers its editor only to this build.
+- `match_move` commands (dashboard: `{matchId, courtId, courtName, start}`, `start` a venue wall-clock time
+  `yyyy-mm-ddTHH:mm`, which the dashboard calls Eastern) come only while hosting: AES's live protocol has no move
+  message. The snapshot's `capabilities` list `match_move`, so the dashboard offers its editor only to this build.
 - `_move_change` (called from `command_change`) maps one to a `--host-apply` `move` (court by `courtId` in the parse,
-  start through `_file_clock`, the inverse of `_eastern_naive`), updating the batch's working parse so a later move in
-  the same batch sees it. A match or court the file doesn't have, or a played match, is acked `rejected`. AES's model
+  start through `_file_clock`, which passes it unchanged: the file keeps the venue's clock), updating the batch's
+  working parse so a later move in the same batch sees it. A match or court the file doesn't have, or a played match,
+  is acked `rejected`. AES's model
   refuses a slot another match holds (the bridge never bumps one, unlike AES's own drag); that comes back as
   `rejected` with AES's reason, the rest of the batch applied.
 - Moves of a group arrive created in the order they must be applied (the dashboard's `orderMoves`: each after the one
@@ -432,7 +433,9 @@ Maps a `tournament_data.json` match dict:
 - `playId`: pool/bracket PlayID, passed through from bridge output
 - `courtId`: passed through from bridge output
 - `sets`: `{"team1": x, "team2": y}` → `{"ft": x, "st": y}`
-- `startTime`/`endTime`: UTC ISO 8601 → Eastern local, no offset (via `_eastern_naive`)
+- `startTime`/`endTime`: the bridge's venue-clock time, unchanged (via `_eastern_naive`)
+- `completeShortName`: the bridge's `shortName` (AES's `Match.CompleteShortName`, e.g. `R3G1AM1`); empty → `None`. `push_delta` sends
+  it too
 - `workTeam`: empty string → `None`
 - `hasResult`: from `decided` bool
 
@@ -543,7 +546,7 @@ in the bridge) to the dashboard's `docs/bracket-ingest-spec.md` shape:
   bare `"Gold"` — confirmed by diffing against a real web-API response for the same bracket.
   Fixed by reflecting `FullName`/`ShortName` for `name`/`shortName` and adding a new
   `fullShortName` field for the round-prefixed `CompleteShortName` value.
-- `date`: Eastern date (via `_eastern_naive`, date portion only) of the **root** (final) match's
+- `date`: date (via `_eastern_naive`, date portion only) of the **root** (final) match's
   `startTime` — not the earliest match in the tree
 - `matchFormat`/`typeOfMatches`/`setCount`/`pointsToWinNormalSet`/`pointsToWinDecidingSet`:
   same shape/meaning as `_pool_payload()`'s, passed through as-is from the bridge
@@ -557,9 +560,10 @@ in the bridge) to the dashboard's `docs/bracket-ingest-spec.md` shape:
   finalize the bracket. Drives the dashboard's bracket finalize cards and the `/bracket` push.
 
 ### `_eastern_naive(iso_str)` → "YYYY-MM-DDTHH:MM:SS"
-Converts UTC ISO 8601 string to Eastern local time without offset.
-Uses `zoneinfo.ZoneInfo('America/New_York')` (Python 3.9+); falls back to
-fixed -5h offset if zoneinfo is unavailable (no DST awareness in fallback).
+A time without an offset (what the bridge writes: the venue's clock reading) is returned as written, to the second.
+`astimezone()` would read it as the PC's local time, so a PC outside Eastern would shift every match. A time with `Z`
+or an offset is converted to Eastern with `zoneinfo.ZoneInfo('America/New_York')`, falling back to a fixed -5h offset
+if zoneinfo is unavailable (no DST awareness in fallback).
 
 ---
 

@@ -186,7 +186,7 @@ Confirmed present via reflection dump of EventScheduler_Release.exe:
 | `Sets` | Match.Set[] | All set slots; FirstTeamScore/SecondTeamScore are nullable int |
 | `ScheduledCourtText` | string | "Court 1" or "No Court" |
 | `ScheduledCourtID` | int | Internal — access via `RInt(m, "ScheduledCourtID")` |
-| `ScheduledStartDateTime` | DateTime | UTC |
+| `ScheduledStartDateTime` | DateTime | Venue clock: the time as entered on AES's court grid, not a true instant and not UTC |
 | `ScheduledEndDateTime` | DateTime | Computed from start + MatchLength |
 | `MatchLength` | int | Minutes |
 | `TypeOfOutcome` | Match.OutcomeType | Undecided / FirstTeamWon / SecondTeamWon / Tie / Forfeit variants |
@@ -279,7 +279,7 @@ Root nodes are those not referenced as TopSource or BottomSource by any other pl
   "courts":  [{ "courtId", "name" }],
   "matches": [{
     "matchId", "courtId", "courtName",
-    "startTime", "endTime",   // UTC ISO 8601
+    "startTime", "endTime",   // venue clock, "yyyy-MM-ddTHH:mm:ss", no offset (Wall() in AESBridge.cs)
     "matchLength",            // minutes
     "workTeamNumber", "typeOfWorkTeam",  // raw fields behind the formatted "workTeam" text below
     "team1", "team2", "workTeam",
@@ -297,7 +297,7 @@ Root nodes are those not referenced as TopSource or BottomSource by any other pl
     "divisionCode", "divisionName",
     "divisionId",  // Division.EventDivisionAssignmentID, int|null
     "courts": [{ "courtId", "name" }],  // Pool.Courts (reflection); fallback: single entry from first match
-    "date",        // "YYYY-MM-DD" UTC, from first scheduled match
+    "date",        // "YYYY-MM-DD" (venue clock), from first scheduled match
     "goldSpotsCount", // always null here — bridge doesn't compute this, see goldSpotsCount note below
     "matchFormat", "typeOfMatches", "setCount",
     "pointsToWinNormalSet", "pointsToWinDecidingSet",  // see "Known Play Properties" above

@@ -166,7 +166,8 @@ What the connector does with it:
 ```
 
 Queued by the dashboard only while this connector hosts the event's `.vsf` (AES's live protocol has no move
-message), and only for a build listing `"match_move"`. `start` is an Eastern wall-clock time; the match keeps its
+message), and only for a build listing `"match_move"`. `start` is a wall-clock time on the court grid (the venue's
+clock; the dashboard calls it Eastern) and is written to the file as given; the match keeps its
 length. Applied with the batch's other commands through `AESBridge.exe --host-apply` (`move`, AES's
 `Court.ScheduleMatch`). Acks: `applied`; `rejected` for a match or court the file doesn't have, a played match, or a
 slot another match holds (AES's reason). See monitor/CLAUDE.md, "Relay hosting: court moves".
