@@ -434,7 +434,7 @@ Maps a `tournament_data.json` match dict:
 - `courtId`: passed through from bridge output
 - `sets`: `{"team1": x, "team2": y}` → `{"ft": x, "st": y}`
 - `startTime`/`endTime`: the bridge's venue-clock time, unchanged (via `_eastern_naive`)
-- `matchCode`: the bridge's `shortName` (AES's whole match code, e.g. `R3G1AM1`); empty → `None`. `push_delta` sends
+- `completeShortName`: the bridge's `shortName` (AES's `Match.CompleteShortName`, e.g. `R3G1AM1`); empty → `None`. `push_delta` sends
   it too
 - `workTeam`: empty string → `None`
 - `hasResult`: from `decided` bool

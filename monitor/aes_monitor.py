@@ -654,8 +654,8 @@ def _match_payload(m):
         'team1Code': m.get('team1Code'),
         'team2Code': m.get('team2Code'),
         'workTeam':  m.get('workTeam') or None,
-        # AES's whole match code ("R3G1AM1"), as AES gives it.
-        'matchCode': m.get('shortName') or None,
+        # AES's Match.CompleteShortName ("R3G1AM1"), which the bridge calls shortName.
+        'completeShortName': m.get('shortName') or None,
         'hasResult': bool(m.get('decided')),
         'sets':      [{'ft': s['team1'], 'st': s['team2']} for s in m.get('sets', [])],
     }
@@ -1002,7 +1002,7 @@ def push_delta(entry_obj, tournament_data, observed_at, base_url, ingest_key, ti
             'team1':     match_info.get('team1', ''),
             'team2':     match_info.get('team2', ''),
             'workTeam':  match_info.get('workTeam') or None,
-            'matchCode': match_info.get('shortName') or None,
+            'completeShortName': match_info.get('shortName') or None,
             'hasResult': outcome_code in ('1', '2', '3', '4', '5'),
             'sets':      set_scores,
             'outcome':   outcome_map.get(outcome_code, 'Undecided'),
