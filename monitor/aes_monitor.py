@@ -615,11 +615,17 @@ def _post(url, payload_obj, ingest_key, timeout, label, cf_headers=None):
 
 
 def _eastern_naive(iso_str):
-    """Convert an ISO 8601 UTC string from the bridge to Eastern local time, no offset."""
+    """A match time from the bridge as the dashboard takes it: "YYYY-MM-DDTHH:MM:SS", no offset.
+
+    The bridge writes the schedule file's clock reading with no offset. That is the venue's local time as entered on
+    AES's court grid, and what the dashboard expects in the field it calls Eastern, so it passes through unchanged:
+    this computer's time zone must never matter. Only a time with "Z" or an offset is converted, to Eastern."""
     try:
         import datetime as _dt
-        # bridge emits e.g. "2025-06-28T17:30:00.0000000+00:00"
         dt = _dt.datetime.fromisoformat(iso_str.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            # astimezone() would read it as this computer's local time.
+            return dt.strftime('%Y-%m-%dT%H:%M:%S')
         # Convert to Eastern — use zoneinfo (Python 3.9+) or fall back to fixed offset
         try:
             from zoneinfo import ZoneInfo
@@ -648,6 +654,8 @@ def _match_payload(m):
         'team1Code': m.get('team1Code'),
         'team2Code': m.get('team2Code'),
         'workTeam':  m.get('workTeam') or None,
+        # AES's whole match code ("R3G1AM1"), as AES gives it.
+        'matchCode': m.get('shortName') or None,
         'hasResult': bool(m.get('decided')),
         'sets':      [{'ft': s['team1'], 'st': s['team2']} for s in m.get('sets', [])],
     }
@@ -994,6 +1002,7 @@ def push_delta(entry_obj, tournament_data, observed_at, base_url, ingest_key, ti
             'team1':     match_info.get('team1', ''),
             'team2':     match_info.get('team2', ''),
             'workTeam':  match_info.get('workTeam') or None,
+            'matchCode': match_info.get('shortName') or None,
             'hasResult': outcome_code in ('1', '2', '3', '4', '5'),
             'sets':      set_scores,
             'outcome':   outcome_map.get(outcome_code, 'Undecided'),
@@ -2054,17 +2063,10 @@ def _play_label(kind, play):
 
 
 def _file_clock(wall):
-    """The dashboard's Eastern wall-clock time ('yyyy-mm-ddTHH:mm') on the clock the hosted file keeps, as the
-    bridge's move takes it: the inverse of _eastern_naive, which reads the file's times as this computer's local time.
-    On a laptop set to Eastern it is the same text."""
+    """The dashboard's wall-clock time ('yyyy-mm-ddTHH:mm') as the bridge's move takes it: the same text, since the
+    hosted file keeps the venue's clock reading (the inverse of _eastern_naive). Raises ValueError for anything else."""
     import datetime as _dt
-    naive = _dt.datetime.strptime(wall, '%Y-%m-%dT%H:%M')
-    try:
-        from zoneinfo import ZoneInfo
-        local = naive.replace(tzinfo=ZoneInfo('America/New_York')).astimezone().replace(tzinfo=None)
-    except ImportError:
-        local = naive
-    return local.strftime('%Y-%m-%dT%H:%M')
+    return _dt.datetime.strptime(wall, '%Y-%m-%dT%H:%M').strftime('%Y-%m-%dT%H:%M')
 
 
 def _move_change(cmd, work):

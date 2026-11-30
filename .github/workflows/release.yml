@@ -35,7 +35,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "AESBridge build failed" }
 
           # tzdata: Windows has no IANA time zone database, so zoneinfo ("America/New_York") needs this package,
-          # bundled into the exe below (--collect-data). Without it a hosted court move fails on the built exe.
+          # bundled into the exe below (--collect-data). Needed to convert a time that carries an offset.
           python -m pip install --quiet pycryptodome tzdata pyinstaller==6.21.0
           # The label the monitor prints at startup - the same name as the release published below.
           $sha = git rev-parse --short HEAD
