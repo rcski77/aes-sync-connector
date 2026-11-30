@@ -187,12 +187,13 @@ daemon thread from startup (when the config has an endpoint, a key and the bridg
 
 ## Relay hosting: court moves (phase 4)
 
-- `match_move` commands (dashboard: `{matchId, courtId, courtName, start}`, `start` a venue wall-clock time, called Eastern by the dashboard,
-  `yyyy-mm-ddTHH:mm`) come only while hosting: AES's live protocol has no move message. The snapshot's `capabilities`
-  list `match_move`, so the dashboard offers its editor only to this build.
+- `match_move` commands (dashboard: `{matchId, courtId, courtName, start}`, `start` a venue wall-clock time
+  `yyyy-mm-ddTHH:mm`, which the dashboard calls Eastern) come only while hosting: AES's live protocol has no move
+  message. The snapshot's `capabilities` list `match_move`, so the dashboard offers its editor only to this build.
 - `_move_change` (called from `command_change`) maps one to a `--host-apply` `move` (court by `courtId` in the parse,
-  start through `_file_clock`, which passes it unchanged: the file keeps the venue's clock), updating the batch's working parse so a later move in
-  the same batch sees it. A match or court the file doesn't have, or a played match, is acked `rejected`. AES's model
+  start through `_file_clock`, which passes it unchanged: the file keeps the venue's clock), updating the batch's
+  working parse so a later move in the same batch sees it. A match or court the file doesn't have, or a played match,
+  is acked `rejected`. AES's model
   refuses a slot another match holds (the bridge never bumps one, unlike AES's own drag); that comes back as
   `rejected` with AES's reason, the rest of the batch applied.
 - Moves of a group arrive created in the order they must be applied (the dashboard's `orderMoves`: each after the one
