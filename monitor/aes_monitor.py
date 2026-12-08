@@ -145,7 +145,7 @@ REMOTE_FINISH_DATA       = '33282'   # pool finish ranks set/cleared
 #   score_clear: score_correction with "clear": true (the result removed), applied while hosting a .vsf only.
 #   reseed: one tier of a round's reseed, applied whole while hosting a .vsf (Relay hosting phase 4b; AES has no live
 #           message for one either).
-CAPABILITIES = ('finish_ranks_clear', 'match_move', 'score_clear', 'reseed')
+CAPABILITIES = ('finish_ranks_clear', 'match_move', 'score_clear', 'reseed', 'vs_results')
 
 OUTCOMES = {
     '0': 'Undecided', '1': 'FirstTeamWon', '2': 'SecondTeamWon',
@@ -1572,6 +1572,7 @@ class RelayHost:
         self.publish_interval = PUBLISH_INTERVAL_DEFAULT
         self.publish_now_requested = None
         self.publisher = None         # RelayPublisher, set by monitor(); adds its state to the report
+        self.vs_puller = None         # VsResultsPuller (phase 5), set by monitor(); adds its state to the report
         # The latest version, kept in data/ while hosting: a copy of the store's newest version (phase 3). It is what
         # gets published and what is written next to the dropped file as '(Relay latest).vsf' when hosting stops.
         self.latest_path = os.path.join(DATA_DIR, 'relay_latest.vsf')
@@ -1674,6 +1675,8 @@ class RelayHost:
         report.update(self.publisher.report_fields() if self.publisher and state == 'hosting'
                       else RelayPublisher.empty_fields())
         report.update(self.version_fields() if state == 'hosting' else VersionStore.empty_fields())
+        report.update(self.vs_puller.report_fields() if self.vs_puller and state == 'hosting'
+                      else VsResultsPuller.empty_fields())
         return report
 
     # ── versions (phase 3) ──
@@ -1988,6 +1991,9 @@ class VersionStore:
         if kind == 'file':
             self.index['fileSha'] = file_sha
             self.index['changesSinceFile'] = 0
+            # Phase 5: a new start from the file forgets which VolleyStation results were taken; the next pull
+            # compares each with the file again (equal ones write nothing).
+            VsResultsStore(self.folder).clear()
         else:
             self.index['changesSinceFile'] = (self.index.get('changesSinceFile') or 0) + 1
         self.index['changesSinceVersion'] = 0
@@ -2316,6 +2322,404 @@ class RelayBatcher:
             log(f"Publish version {number}: version {entry['number']} is a copy of it; publishing.")
             host.push_latest(sync=True)
             host.publish_requested.set()
+
+
+# ── Relay hosting: VolleyStation finished results (phase 5) ───────────────────
+# With the AES Scheduler closed, nothing pulls VolleyStation's finished results from AES's server into the file, and
+# the .vsf is the only source of what AES's results site shows. So while hosting, signed in, for an event whose
+# VolleyStation integration is on (asked once per hosting start, as the Scheduler asks on every file open), Relay
+# Sync pulls GetVolleyStationMatchResults every VS_PULL_INTERVAL over the publisher's sign-in (AESBridge.exe
+# --vs-results-json, login on stdin) and applies what's new through --host-apply as score changes, like the
+# dashboard's score entry: finishes, auto-set finishes and the next publish follow as usual.
+#
+# Unlike the Scheduler, which rewrites every returned match (and its LastScoreDateTimeEntered) on every pull, Relay
+# applies a result only when its outcome or sets differ from the working copy. It remembers, per match, the last
+# VolleyStation result it took (MatchResultId, UpdatedDate, outcome, sets) in data/versions/vs_results.json:
+#   - the same result again: nothing (so a staff correction made on the dashboard afterwards is kept);
+#   - VolleyStation's result changed (a correction there; its UpdatedDate is newer): applied once. If staff had
+#     changed that match since, it is reported (the dashboard shows a feed card), never silent;
+#   - a first result that differs from a score staff entered before it came: applied (VolleyStation is the score
+#     sheet) and reported likewise;
+#   - an older UpdatedDate than the one taken: ignored.
+# Nothing is ever cleared from VolleyStation, and an Undecided result is skipped.
+
+VS_PULL_INTERVAL = 180          # seconds, as the Scheduler's Auto Sync Scores (3 minutes)
+VS_RETRY_INTERVAL = 60          # after a failed pull
+VS_STATE_FILE = 'vs_results.json'
+VS_OVERRIDES_REPORTED = 20
+VS_FLIP_OUTCOME = {'FirstTeamWon': 'SecondTeamWon', 'SecondTeamWon': 'FirstTeamWon',
+                   'FirstTeamForfeit': 'SecondTeamForfeit', 'SecondTeamForfeit': 'FirstTeamForfeit'}
+VS_OUTCOMES = ('FirstTeamWon', 'SecondTeamWon', 'Tie', 'FirstTeamForfeit', 'SecondTeamForfeit')
+
+
+def _vs_team_key(name):
+    """A team name to compare VolleyStation's with the file's: no '(seed)' suffix, letters and digits only."""
+    base = re.sub(r'\s*\([^)]*\)\s*$', '', name or '')
+    return ''.join(ch for ch in base.casefold() if ch.isalnum())
+
+
+def _vs_orientation(result, match):
+    """'same' when VolleyStation's first team is the file's first team, 'swapped' when it's clearly the second,
+    'unknown' when the names don't settle it (a slot like "Winner of ..." still in the file)."""
+    f, s = _vs_team_key(result.get('firstTeamName')), _vs_team_key(result.get('secondTeamName'))
+    t1, t2 = _vs_team_key(match.get('team1')), _vs_team_key(match.get('team2'))
+    if f and f == t1 or s and s == t2:
+        return 'same'
+    if f and f == t2 or s and s == t1:
+        return 'swapped'
+    return 'unknown'
+
+
+def vs_normalize(result, match):
+    """VolleyStation's result as the file would hold it: (outcome, ((ft, st), ...)) on the file's team order, or None
+    for a result that isn't finished. Sets of 0-0 (unplayed) are dropped."""
+    outcome = result.get('outcome')
+    if outcome not in VS_OUTCOMES:
+        return None
+    sets = tuple((int(a), int(b)) for a, b in (result.get('sets') or []) if not (int(a) == 0 and int(b) == 0))
+    if _vs_orientation(result, match) == 'swapped':
+        outcome = VS_FLIP_OUTCOME.get(outcome, outcome)
+        sets = tuple((b, a) for a, b in sets)
+    return outcome, sets
+
+
+def vs_current(match):
+    """The working copy's result for a match, in the same shape: (outcome, ((ft, st), ...))."""
+    return (match.get('outcome') or 'Undecided',
+            tuple((int(s['team1']), int(s['team2'])) for s in match.get('sets') or []))
+
+
+def _vs_date(value):
+    """VolleyStation's UpdatedDate as a comparable UTC datetime, or None. A time without a zone is taken as UTC:
+    only its order against the same server's other times matters."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        text = value.replace('Z', '+00:00')
+        m = re.match(r'^(.*T\d\d:\d\d:\d\d)(\.\d+)?(.*)$', text)  # Python 3.10 reads at most 6 fraction digits
+        if m:
+            text = m.group(1) + ((m.group(2) or '')[:7]) + m.group(3)
+        d = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+
+
+def _vs_newer(new, old):
+    """True / False when both dates are known, None when either isn't."""
+    a, b = _vs_date(new), _vs_date(old)
+    if a is None or b is None:
+        return None
+    return a > b
+
+
+def _vs_text(result):
+    outcome, sets = result
+    if outcome in ('FirstTeamForfeit', 'SecondTeamForfeit'):
+        who = 'first' if outcome == 'FirstTeamForfeit' else 'second'
+        return f"{who} team forfeit" + (f" ({', '.join(f'{a}-{b}' for a, b in sets)})" if sets else '')
+    if not sets:
+        return 'no score' if outcome == 'Undecided' else outcome
+    return ', '.join(f'{a}-{b}' for a, b in sets)
+
+
+def vs_decide(results, work, state, event_id=None):
+    """Decide what VolleyStation's `results` (the bridge's list) change in the working copy `work` (its parse), given
+    `state` ({matchId str: {'resultId', 'updatedDate', 'outcome', 'sets'}}, the last result taken per match).
+    Pure. Returns a dict:
+      changes:   [(change, summary, match_id, entry, override)] to apply with --host-apply (score changes);
+                 `entry` is the state to keep once it's applied, `override` a report item or None
+      seen:      {matchId str: entry} for results equal to the working copy (state to keep, nothing to write)
+      skipped:   counts by reason: 'unknown_match', 'other_event', 'unfinished', 'repeat', 'older'
+    """
+    matches = {m.get('matchId'): m for m in work.get('matches', [])}
+    out = {'changes': [], 'seen': {}, 'skipped': {}}
+
+    def skip(reason):
+        out['skipped'][reason] = out['skipped'].get(reason, 0) + 1
+
+    latest = {}
+    for r in results or []:
+        mid = r.get('matchId')
+        if not isinstance(mid, int):
+            skip('unknown_match')
+            continue
+        if event_id is not None and r.get('eventId') not in (None, 0, event_id):
+            skip('other_event')
+            continue
+        # The server could list a match twice (an old result and its correction): take the newest.
+        old = latest.get(mid)
+        if old is None or _vs_newer(r.get('updatedDate'), old.get('updatedDate')) or \
+                (_vs_newer(r.get('updatedDate'), old.get('updatedDate')) is None and
+                 (r.get('matchResultId') or 0) > (old.get('matchResultId') or 0)):
+            latest[mid] = r
+
+    for mid, r in latest.items():
+        m = matches.get(mid)
+        if m is None:
+            skip('unknown_match')
+            continue
+        vs = vs_normalize(r, m)
+        if vs is None:
+            skip('unfinished')
+            continue
+        key = str(mid)
+        prev = state.get(key)
+        entry = {'resultId': r.get('matchResultId'), 'updatedDate': r.get('updatedDate'),
+                 'outcome': vs[0], 'sets': [list(p) for p in vs[1]]}
+        prev_vs = (prev['outcome'], tuple(tuple(p) for p in prev.get('sets') or [])) if prev else None
+        if prev_vs == vs:
+            skip('repeat')  # staff may have corrected it since: kept
+            if prev.get('resultId') != entry['resultId'] or prev.get('updatedDate') != entry['updatedDate']:
+                out['seen'][key] = entry
+            continue
+        if prev is not None and _vs_newer(r.get('updatedDate'), prev.get('updatedDate')) is False:
+            skip('older')
+            continue
+        cur = vs_current(m)
+        if cur == vs:
+            out['seen'][key] = entry
+            continue
+        override = None
+        if cur[0] != 'Undecided' and (prev_vs is None or cur != prev_vs):
+            # Staff had a different score in: entered before VolleyStation's came, or corrected after it.
+            override = {'matchId': mid, 'kind': 'entered' if prev_vs is None else 'corrected',
+                        'was': _vs_text(cur), 'now': _vs_text(vs), 'updatedDate': r.get('updatedDate')}
+        change = {'op': 'score', 'match': mid, 'sets': [list(p) for p in vs[1]], 'outcome': vs[0]}
+        label = f"{m.get('divisionCode') or ''} {m.get('shortName') or abs(mid)}".strip()
+        what = 'VolleyStation correction' if prev_vs is not None else 'VolleyStation'
+        out['changes'].append((change, f"{label}: {_vs_text(vs)} ({what})", mid, entry, override))
+    return out
+
+
+def bridge_vs_results(bridge_exe, request):
+    """Run AESBridge.exe --vs-results-json with `request` (holding the login) on stdin. Returns its result line.
+    Never logs the request."""
+    try:
+        ensure_data_dir()
+        r = subprocess.run([bridge_exe, '--vs-results-json'], input=json.dumps(request).encode('utf-8'),
+                           capture_output=True, timeout=180, cwd=DATA_DIR)
+        lines = [l for l in r.stdout.decode('utf-8', 'replace').splitlines() if l.strip().startswith('{')]
+        if lines:
+            return json.loads(lines[-1])
+        return {'ok': False, 'result': 'error', 'detail': f'no answer from the bridge (exit {r.returncode})'}
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'result': 'no_answer', 'detail': 'the bridge timed out'}
+    except Exception as e:
+        return {'ok': False, 'result': 'error', 'detail': type(e).__name__}
+
+
+class VsResultsStore:
+    """data/versions/vs_results.json: the last VolleyStation result taken per match. In the versions folder, so
+    another event's state is put aside with its versions (VersionStore.adopt)."""
+
+    def __init__(self, folder=None):
+        self.folder = folder or VERSIONS_DIR
+
+    def _path(self):
+        return os.path.join(self.folder, VS_STATE_FILE)
+
+    def load(self, event_key):
+        try:
+            with open(self._path(), 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if data.get('eventKey') == event_key and isinstance(data.get('matches'), dict):
+                return data['matches']
+        except (OSError, ValueError, AttributeError):
+            pass
+        return {}
+
+    def save(self, event_key, matches):
+        os.makedirs(self.folder, exist_ok=True)
+        tmp = self._path() + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'eventKey': event_key, 'matches': matches}, f, indent=1)
+        os.replace(tmp, self._path())
+
+    def clear(self):
+        try:
+            os.remove(self._path())
+        except FileNotFoundError:
+            pass
+
+
+class VsResultsPuller:
+    """Pulls VolleyStation's finished results while hosting and applies the new ones. Its own thread: a pull takes
+    a few seconds and must not hold up the report, a batch or a publish."""
+
+    def __init__(self, host, publisher, bridge_exe, store=None):
+        self.host = host
+        self.publisher = publisher
+        self.bridge_exe = bridge_exe
+        self.store = store or VsResultsStore()
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.hosting_key = None
+            self.integration = None     # 'on' | 'off' | 'not_aes_event' | None (not asked yet, or the ask failed)
+            self.next_pull = 0.0        # time.time() of the next pull
+            self.last_pull_at = None
+            self.last_result = None     # the bridge's word
+            self.last_count = None      # results the last pull returned
+            self.applied = 0            # results applied since hosting started
+            self.last_applied_at = None
+            self.last_error = None
+            self.overrides = []         # newest last; reported newest first
+
+    @staticmethod
+    def empty_fields():
+        return {'vsResults': None}
+
+    def report_fields(self):
+        with self.lock:
+            if self.hosting_key is None:
+                return {'vsResults': None}
+            return {'vsResults': {
+                'integration': self.integration,
+                'lastPullAt': _utc_iso_ms(self.last_pull_at) if self.last_pull_at else None,
+                'lastPullResult': self.last_result,
+                'lastPullCount': self.last_count,
+                'applied': self.applied,
+                'lastAppliedAt': _utc_iso_ms(self.last_applied_at) if self.last_applied_at else None,
+                'lastError': self.last_error,
+                'overrides': list(reversed(self.overrides[-VS_OVERRIDES_REPORTED:])),
+            }}
+
+    def _set(self, **kw):
+        with self.lock:
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    def run(self, stop_event):
+        while not stop_event.is_set():
+            try:
+                self.step()
+            except Exception as e:
+                log(f"VolleyStation pull error: {type(e).__name__}: {e}")
+                self._set(last_error=f'{type(e).__name__}', next_pull=time.time() + VS_RETRY_INTERVAL)
+            stop_event.wait(2)
+
+    def step(self):
+        hosted = self.host.hosted()
+        if not hosted:
+            if self.hosting_key is not None:
+                self.reset()
+            return
+        if self.hosting_key != hosted['path']:
+            self.reset()
+            ev = (hosted['data'] or {}).get('event', {})
+            event_id = ev.get('eventId')
+            self._set(hosting_key=hosted['path'])
+            if not isinstance(event_id, int) or event_id <= 0 or ev.get('manualAddition'):
+                # A hand-built event has no AES event id to ask about (the Scheduler doesn't ask either).
+                self._set(integration='not_aes_event')
+                log("VolleyStation: a hand-built event, so no VolleyStation results to pull.")
+        if self.integration in ('off', 'not_aes_event'):
+            return
+        if not self.publisher.signed_in or self.host.conflict or time.time() < self.next_pull:
+            return
+        self.pull(hosted)
+
+    def pull(self, hosted):
+        event_id = hosted['data']['event']['eventId']
+        login = load_aes_login()
+        if not login:
+            self.publisher._set(signed_in=False)
+            return
+        ask = self.integration is None
+        result = bridge_vs_results(self.bridge_exe, {'email': login[0], 'password': login[1], 'eventId': event_id,
+                                                     'checkIntegration': ask, 'pull': True})
+        login = None
+        word = result.get('result') or 'error'
+        now = datetime.datetime.now(datetime.timezone.utc)
+        self._set(last_pull_at=now, last_result=word)
+        if word == 'sign_in_invalid':
+            forget_aes_login()
+            self.publisher._set(signed_in=False)
+            if self.publisher.signin:
+                self.publisher.signin.skipped = False
+            self._set(next_pull=time.time() + VS_RETRY_INTERVAL)
+            log("VolleyStation: AES didn't accept the saved login. Sign in again at this window.")
+            return
+        if word in ('integration_off', 'integration_denied'):
+            self._set(integration='off', last_error=None)
+            log("VolleyStation: the integration is off for this event in AES, so there are no results to pull.")
+            return
+        if word != 'results':
+            detail = result.get('detail')
+            self._set(last_error=f"{word}{': ' + detail if detail else ''}"[:200],
+                      next_pull=time.time() + VS_RETRY_INTERVAL)
+            log(f"VolleyStation: pull failed ({word}{': ' + detail if detail else ''}); trying again in "
+                f"{VS_RETRY_INTERVAL} s.")
+            return
+        if ask:
+            self._set(integration='on')
+            log("VolleyStation: the integration is on for this event; pulling finished results every 3 minutes.")
+        results = result.get('results') or []
+        self._set(last_count=len(results), next_pull=time.time() + VS_PULL_INTERVAL)
+        self.apply(results, event_id)
+
+    def apply(self, results, event_id):
+        """Decide against the working copy and apply the new results as one batch, under the host's write lock."""
+        host = self.host
+        with host.write_lock:
+            if not host.hosted() or host.conflict:
+                return
+            key = host.event_key
+            state = self.store.load(key)
+            decision = vs_decide(results, host.latest_data() or {}, state, event_id)
+            changes = list(decision['changes'])
+            dirty = bool(decision['seen'])
+            state.update(decision['seen'])
+            errors = []
+            while changes:
+                out_vsf = os.path.join(DATA_DIR, 'vs_out.vsf')
+                out_json = os.path.join(DATA_DIR, 'vs_out.json')
+                res = host_apply(self.bridge_exe, host.store.latest_path(), [c for c, *_ in changes], out_vsf, out_json)
+                if res.get('ok'):
+                    try:
+                        with open(out_json, 'r', encoding='utf-8-sig') as f:
+                            data = json.load(f)
+                    except Exception as e:
+                        res = {'ok': False, 'reason': 'error', 'error': f'parse output: {e}'}
+                    else:
+                        host.store.apply_batch(out_vsf, [s for _, s, *_ in changes], [], False, data=data)
+                        host.set_latest(data)
+                        at = datetime.datetime.now(datetime.timezone.utc)
+                        for _, _, mid, entry, override in changes:
+                            state[str(mid)] = entry
+                            if override:
+                                self.overrides.append(dict(override, at=_utc_iso_ms(at)))
+                        dirty = True
+                        with self.lock:
+                            self.applied += len(changes)
+                            self.last_applied_at = at
+                            self.overrides = self.overrides[-VS_OVERRIDES_REPORTED:]
+                        log("VolleyStation: " + '; '.join(s for _, s, *_ in changes))
+                        for _, _, mid, _, override in changes:
+                            if override:
+                                log(f"VolleyStation: match {abs(mid)} had a different score from staff "
+                                    f"({override['was']}); VolleyStation's {override['now']} replaced it.")
+                        host.push_latest(sync=True)
+                        break
+                index = res.get('index')
+                if res.get('reason') == 'rejected' and isinstance(index, int) and 0 <= index < len(changes):
+                    _, summary, mid, entry, _ = changes.pop(index)
+                    # Remember it, so the same refused result isn't tried every pull; a new one from VolleyStation is.
+                    state[str(mid)] = dict(entry, refused=str(res.get('error'))[:120])
+                    dirty = True
+                    errors.append(f"match {abs(mid)}: AES refused it ({res.get('error')})")
+                    log(f"VolleyStation: AES refused {summary}: {res.get('error')}")
+                    continue
+                errors.append(f"not applied ({res.get('reason')}: {res.get('error')})")
+                log(f"VolleyStation: results not applied ({res.get('reason')}: {res.get('error')}). Nothing "
+                    f"changed; trying again at the next pull.")
+                break
+            if dirty:
+                self.store.save(key, state)
+            self._set(last_error='; '.join(errors)[:200] if errors else None)
 
 
 # ── Relay hosting: AES sign-in and publishing (phase 2) ────────────────────────
@@ -2852,7 +3256,10 @@ def monitor(cfg):
         publisher.signin = AesSignIn(publisher, bridge_exe)
         relay_host.publisher = publisher
         batcher = RelayBatcher(relay_host, bridge_exe, outbox_poll_interval)
+        vs_puller = VsResultsPuller(relay_host, publisher, bridge_exe)
+        relay_host.vs_puller = vs_puller
         stop_hosting_threads = threading.Event()
+        threading.Thread(target=vs_puller.run, args=(stop_hosting_threads,), daemon=True).start()
         threading.Thread(target=batcher.run, args=(stop_hosting_threads,), daemon=True).start()
         threading.Thread(target=relay_host.run, args=(stop_hosting_threads,), daemon=True).start()
         threading.Thread(target=publisher.run, args=(stop_hosting_threads,), daemon=True).start()
@@ -3084,6 +3491,152 @@ def monitor(cfg):
         except KeyboardInterrupt:
             log("Shutting down."); break
 
+def vs_probe(argv):
+    """Read-only check of VolleyStation results for a real event (relay-hosting-plan.md phase 5, "To confirm"):
+        python aes_monitor.py --vs-probe <event.vsf> [--pulls N] [--every SECONDS]
+    Reads a copy of the .vsf (never the file itself), asks for the AES login at this console (kept in memory only,
+    never saved), pulls the event's VolleyStation results N times, and writes each server answer and a comparison
+    with the file to data/vs_probe/. Publishes nothing and writes no .vsf."""
+    global DATA_DIR
+    args = list(argv)
+    pulls, every, path = 1, VS_PULL_INTERVAL, None
+    while args:
+        a = args.pop(0)
+        if a == '--pulls' and args:
+            pulls = max(1, int(args.pop(0)))
+        elif a == '--every' and args:
+            every = max(30, int(args.pop(0)))
+        elif path is None:
+            path = a
+    if not path or not os.path.isfile(path):
+        print("Usage: --vs-probe <event.vsf> [--pulls N] [--every SECONDS]")
+        return 2
+    bridge_exe, how = resolve_bridge('')
+    if not bridge_exe:
+        print("AESBridge.exe not found.")
+        return 1
+    probe_dir = os.path.join(DATA_DIR, 'vs_probe')
+    os.makedirs(probe_dir, exist_ok=True)
+    DATA_DIR = probe_dir  # the bridge's outputs and AES's errors.log go here, apart from any hosting
+    copy_path = os.path.join(probe_dir, 'event_copy.vsf')
+    shutil.copyfile(path, copy_path)
+    result, data = load_vsf(copy_path, bridge_exe)
+    if not result.get('ok') or not data:
+        print(f"Can't read the file: {result.get('reason')} {result.get('error') or ''}")
+        return 1
+    ev = data.get('event', {})
+    event_id = ev.get('eventId')
+    matches = {m['matchId']: m for m in data.get('matches', [])}
+    print(f"Event: {ev.get('name')} (AES event {event_id}), {len(matches)} matches, "
+          f"{sum(1 for m in matches.values() if m.get('decided'))} with a result in the file.")
+    if not isinstance(event_id, int) or event_id <= 0 or ev.get('manualAddition'):
+        print("A hand-built event has no VolleyStation integration to ask about.")
+        return 1
+    print("AES sign-in for this check only: kept in memory while it runs, never saved. Nothing is published.")
+    _enable_vt()
+    email = input("  AES email: ").strip()
+    password = getpass.getpass("  AES password: ")
+    _erase_lines(2)
+    if not email or not password:
+        return 1
+
+    summary_path = os.path.join(probe_dir, 'summary.txt')
+    out = open(summary_path, 'a', encoding='utf-8')
+
+    def say(line=''):
+        print(line)
+        out.write(line + '\n')
+        out.flush()
+
+    say(f"\n=== {datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {ev.get('name')} (AES event {event_id}), "
+        f"file {os.path.basename(path)}")
+    previous = None
+    state = {}
+    try:
+        for n in range(1, pulls + 1):
+            stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+            raw = os.path.join(probe_dir, f'pull-{stamp}.raw.json')
+            res = bridge_vs_results(bridge_exe, {'email': email, 'password': password, 'eventId': event_id,
+                                                 'checkIntegration': n == 1, 'pull': True, 'rawFile': raw})
+            with open(os.path.join(probe_dir, f'pull-{stamp}.json'), 'w', encoding='utf-8') as f:
+                json.dump(res, f, indent=1)
+            say(f"\n-- pull {n} at {datetime.datetime.now():%H:%M:%S}: {res.get('result')}"
+                f"{' (integration ' + ('on' if res.get('integration') else 'off') + ')' if res.get('integration') is not None else ''}"
+                f"{': ' + res['detail'] if res.get('detail') else ''}")
+            if res.get('result') != 'results':
+                if res.get('result') in ('sign_in_invalid', 'integration_off', 'integration_denied'):
+                    break
+            else:
+                rs = res.get('results') or []
+                by_match = {}
+                for r in rs:
+                    by_match.setdefault(r.get('matchId'), []).append(r)
+                known = [m for m in by_match if m in matches]
+                outcomes = {}
+                orient = {}
+                for r in rs:
+                    outcomes[r.get('outcome')] = outcomes.get(r.get('outcome'), 0) + 1
+                    if r.get('matchId') in matches:
+                        o = _vs_orientation(r, matches[r['matchId']])
+                        orient[o] = orient.get(o, 0) + 1
+                dates = sorted(d for d in (r.get('updatedDate') for r in rs) if d)
+                say(f"   {len(rs)} results for {len(by_match)} matches ({sum(1 for v in by_match.values() if len(v) > 1)} "
+                    f"listed more than once); {len(known)} are matches in the file, {len(by_match) - len(known)} aren't.")
+                say(f"   outcomes: {json.dumps(outcomes)}; teams vs the file: {json.dumps(orient)}")
+                say(f"   UpdatedDate: {dates[0] + ' .. ' + dates[-1] if dates else 'none'}"
+                    f"{' (' + str(len(rs) - len(dates)) + ' without)' if len(dates) < len(rs) else ''}")
+                forfeits = [r for r in rs if r.get('outcome') in ('FirstTeamForfeit', 'SecondTeamForfeit')]
+                for r in forfeits[:10]:
+                    say(f"   forfeit: match {abs(r['matchId'])} {r['outcome']} sets {r.get('sets')}")
+                odd = [r for r in rs if r.get('outcome') in VS_OUTCOMES and
+                       vs_normalize(r, matches.get(r['matchId'], {})) is not None and r.get('orders') and
+                       r['orders'] != list(range(len(r['orders'])))]
+                if odd:
+                    say(f"   {len(odd)} results whose set OrderIndex isn't 0, 1, 2...: e.g. {odd[0].get('orders')}")
+                decided_in_file = {mid for mid, m in matches.items() if m.get('decided')}
+                d = vs_decide(rs, {'matches': list(matches.values())}, state, event_id)
+                say(f"   against the file: {len(d['changes'])} would be applied "
+                    f"({sum(1 for c in d['changes'] if c[4])} over a different score already in the file), "
+                    f"{len(d['seen'])} already equal; skipped {json.dumps(d['skipped'])}")
+                not_in_vs = decided_in_file - set(by_match)
+                say(f"   {len(not_in_vs)} matches with a result in the file have no VolleyStation result "
+                    f"(scored elsewhere, or not every finished match comes back)")
+                for c in d['changes'][:15]:
+                    say(f"     would apply: {c[1]}{'  [file had ' + c[4]['was'] + ']' if c[4] else ''}")
+                # Remember as if applied, so the next pull shows only what changed in VolleyStation.
+                state.update(d['seen'])
+                for c in d['changes']:
+                    state[str(c[2])] = c[3]
+                if previous is not None:
+                    prev = {r['matchId']: r for r in previous}
+                    cur = {r['matchId']: r for r in rs}
+                    gone = set(prev) - set(cur)
+                    new = set(cur) - set(prev)
+                    changed = [m for m in set(prev) & set(cur)
+                               if (prev[m].get('outcome'), prev[m].get('sets')) != (cur[m].get('outcome'), cur[m].get('sets'))]
+                    date_only = [m for m in set(prev) & set(cur) if m not in changed
+                                 and prev[m].get('updatedDate') != cur[m].get('updatedDate')]
+                    say(f"   since the last pull: {len(new)} new, {len(gone)} no longer listed, {len(changed)} with "
+                        f"different sets or outcome, {len(date_only)} with only a new UpdatedDate")
+                    for m in changed[:10]:
+                        say(f"     changed: match {abs(m)} {prev[m].get('sets')} -> {cur[m].get('sets')}; UpdatedDate "
+                            f"{prev[m].get('updatedDate')} -> {cur[m].get('updatedDate')}; MatchResultId "
+                            f"{prev[m].get('matchResultId')} -> {cur[m].get('matchResultId')}")
+                previous = rs
+            if n < pulls:
+                say(f"   next pull in {every} s (Ctrl+C stops)")
+                time.sleep(every)
+    except KeyboardInterrupt:
+        say("   stopped.")
+    finally:
+        email = password = None
+        out.close()
+    print(f"\nWritten to {probe_dir}")
+    return 0
+
+
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == '--vs-probe':
+        sys.exit(vs_probe(sys.argv[2:]))
     cfg = load_config()
     monitor(cfg)

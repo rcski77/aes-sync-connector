@@ -58,6 +58,11 @@ class AESBridge
             // --publish-json: Relay Sync's sign-in check and publish; the login comes on stdin as JSON (Publish.cs).
             if (args.Length >= 1 && args[0] == "--publish-json")
                 return Publish.RunJson(args.Skip(1).ToArray());
+            // --vs-results-json: Relay Sync's VolleyStation finished results pull while hosting (VsResults.cs).
+            if (args.Length >= 1 && args[0] == "--vs-results-json")
+                return VsResults.RunJson(args.Skip(1).ToArray());
+            if (args.Length >= 1 && args[0] == "--vs-results-file")
+                return VsResults.RunFile(args.Skip(1).ToArray());
 
             // --host-batch / --plays: headless host-loop spike (HostBatch.cs). Never touches the network.
             if (args.Length >= 1 && args[0] == "--host-batch")
