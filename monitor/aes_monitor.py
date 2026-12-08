@@ -3191,6 +3191,32 @@ def _has_console_input():
         return False
 
 
+ENABLE_QUICK_EDIT_MODE = 0x0040
+ENABLE_EXTENDED_FLAGS = 0x0080  # must be set for a change to the QuickEdit bit to take
+
+
+def quick_edit_off(mode):
+    """The console input mode with QuickEdit off (and everything else kept)."""
+    return (mode & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS
+
+
+def _disable_quick_edit():
+    """Turn off the console's QuickEdit mode. With it on, a click or selection in the Relay Sync window pauses the
+    program at its next log line until Esc or a right-click: while hosting that stops scores, finishes and publishing
+    (a 35 s stall in the 2026-12-08 rehearsal). Copying text still works from the window menu (Edit > Mark)."""
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if k.GetConsoleMode(h, ctypes.byref(mode)):
+            k.SetConsoleMode(h, quick_edit_off(mode.value))
+    except Exception:
+        pass
+
+
 def _enable_vt():
     """Let the console take the escape codes _erase_lines uses (Windows 10+)."""
     try:
@@ -3669,4 +3695,5 @@ if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == '--vs-probe':
         sys.exit(vs_probe(sys.argv[2:]))
     cfg = load_config()
+    _disable_quick_edit()
     monitor(cfg)
