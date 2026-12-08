@@ -63,6 +63,8 @@ class AESBridge
                 return VsResults.RunJson(args.Skip(1).ToArray());
             if (args.Length >= 1 && args[0] == "--vs-results-file")
                 return VsResults.RunFile(args.Skip(1).ToArray());
+            if (args.Length >= 1 && args[0] == "--score-times")
+                return VsResults.RunScoreTimes(args.Skip(1).ToArray());
 
             // --host-batch / --plays: headless host-loop spike (HostBatch.cs). Never touches the network.
             if (args.Length >= 1 && args[0] == "--host-batch")

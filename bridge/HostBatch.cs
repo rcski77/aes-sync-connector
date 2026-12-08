@@ -455,7 +455,24 @@ static class HostBatch
             payload.Add(p[1].ToString(CultureInfo.InvariantCulture));
         }
         if (sf.UpdateWithRemoteEntryData(payload.ToArray()) == null) return "AES did not apply the score";
-        return ScoreHolds(sf.GetMatchByID(id), outcome, pairs);
+        string held = ScoreHolds(sf.GetMatchByID(id), outcome, pairs);
+        if (held == null) StampScoredAt(sf.GetMatchByID(id), c);
+        return held;
+    }
+
+    // Phase 5: "scoredAt" (VolleyStation's UpdatedDate) replaces the "now" AES's MatchData handler just wrote into
+    // LastScoreDateTimeEntered, in the same form (the laptop's local clock, DateTime.ToString()), so the finish time
+    // is when VolleyStation finished the match, not when Relay Sync pulled it. Only for a time with an explicit zone
+    // (Z or an offset: no guessing which clock it is on), within a day of now, and only where AES wrote one (a score
+    // with sets). Anything else keeps AES's own value. Not part of the verified snapshot: it's display text.
+    static void StampScoredAt(Match m, Dictionary<string, object> c)
+    {
+        if (m == null || string.IsNullOrEmpty(m.LastScoreDateTimeEntered)) return;
+        if (!(c.TryGetValue("scoredAt", out object v) && v is string text)) return;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(text.Trim(), @"(Z|[+-]\d\d:?\d\d)$")) return;
+        if (!DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset at)) return;
+        if (Math.Abs((DateTimeOffset.Now - at).TotalHours) > 24) return;
+        m.LastScoreDateTimeEntered = at.ToLocalTime().DateTime.ToString();
     }
 
     static string ScoreHolds(Match m, Match.OutcomeType outcome, List<int[]> pairs)

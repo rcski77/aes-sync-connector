@@ -38,6 +38,7 @@ AESBridge.exe --publish <file.vsf> --key <ServerSafeKey> [--force-results-import
 AESBridge.exe --publish-json                        # Relay Sync: sign-in check or publish; one JSON object on stdin, one JSON line out
 AESBridge.exe --vs-results-json                     # Relay Sync: VolleyStation finished results; JSON on stdin, one JSON line out
 AESBridge.exe --vs-results-file <raw.json>          # tests: the same line from a recorded server answer
+AESBridge.exe --score-times <file.vsf>              # checks: each match's id and LastScoreDateTimeEntered, one JSON line each
 ```
 `--vs-results-json` (`VsResults.cs`, Relay hosting phase 5) reads `{"email", "password", "eventId", "checkIntegration",
 "pull", "rawFile"}` from stdin only, signs in to the sync service, asks `RequestEventVolleystationIntegration` (when
@@ -73,7 +74,8 @@ line on stdout, exit 0 (2 for arguments): `{"ok": true, "format", "supported", "
 "reason": "bad_input"|"refused_format"|"load_failed"|"rejected"|"verify_failed"|"error", "index" (rejected: the
 0-based change refused), "error", "format", "supported"}`. `score` takes an optional `outcome` (`FirstTeamWon`,
 `SecondTeamWon`, `Tie`, checked against the sets; `FirstTeamForfeit`, `SecondTeamForfeit` taken as given, with sets
-or `[]`) and keeps the match's work team. No network.
+or `[]`) and keeps the match's work team. `scoredAt` (optional, ISO with Z or an offset, within a day of now) then
+replaces the `LastScoreDateTimeEntered` AES's handler wrote, in the same form. No network.
 
 `--host-batch` and `--plays` are in `HostBatch.cs` (headless host-loop spike; see
 `docs/WRITE_BACK_EDITOR_SCOPING.md`, "Headless host loop"). They never open a network

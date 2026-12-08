@@ -2345,6 +2345,7 @@ class RelayBatcher:
 
 VS_PULL_INTERVAL = 180          # seconds, as the Scheduler's Auto Sync Scores (3 minutes)
 VS_RETRY_INTERVAL = 60          # after a failed pull
+VS_DENIED_RETRY_INTERVAL = 600  # after AES refused to say whether the integration is on (integration_denied)
 VS_STATE_FILE = 'vs_results.json'
 VS_OVERRIDES_REPORTED = 20
 VS_FLIP_OUTCOME = {'FirstTeamWon': 'SecondTeamWon', 'SecondTeamWon': 'FirstTeamWon',
@@ -2486,6 +2487,10 @@ def vs_decide(results, work, state, event_id=None):
             override = {'matchId': mid, 'kind': 'entered' if prev_vs is None else 'corrected',
                         'was': _vs_text(cur), 'now': _vs_text(vs), 'updatedDate': r.get('updatedDate')}
         change = {'op': 'score', 'match': mid, 'sets': [list(p) for p in vs[1]], 'outcome': vs[0]}
+        if prev_vs is None and r.get('updatedDate'):
+            # The match's finish time in the file (LastScoreDateTimeEntered) from VolleyStation, not the pull: the
+            # bridge takes it only with an explicit zone, else keeps AES's own "now".
+            change['scoredAt'] = r['updatedDate']
         label = f"{m.get('divisionCode') or ''} {m.get('shortName') or abs(mid)}".strip()
         what = 'VolleyStation correction' if prev_vs is not None else 'VolleyStation'
         out['changes'].append((change, f"{label}: {_vs_text(vs)} ({what})", mid, entry, override))
@@ -2494,7 +2499,12 @@ def vs_decide(results, work, state, event_id=None):
 
 def bridge_vs_results(bridge_exe, request):
     """Run AESBridge.exe --vs-results-json with `request` (holding the login) on stdin. Returns its result line.
-    Never logs the request."""
+    Never logs the request. Holds AES_SESSION_LOCK while it runs, so it never overlaps a publish (bridge_aes)."""
+    with AES_SESSION_LOCK:
+        return _bridge_vs_results(bridge_exe, request)
+
+
+def _bridge_vs_results(bridge_exe, request):
     try:
         ensure_data_dir()
         r = subprocess.run([bridge_exe, '--vs-results-json'], input=json.dumps(request).encode('utf-8'),
@@ -2558,7 +2568,7 @@ class VsResultsPuller:
     def reset(self):
         with self.lock:
             self.hosting_key = None
-            self.integration = None     # 'on' | 'off' | 'not_aes_event' | None (not asked yet, or the ask failed)
+            self.integration = None     # 'on' | 'off' | 'not_aes_event' | None (not asked yet, the ask failed or was denied)
             self.next_pull = 0.0        # time.time() of the next pull
             self.last_pull_at = None
             self.last_result = None     # the bridge's word
@@ -2643,9 +2653,18 @@ class VsResultsPuller:
             self._set(next_pull=time.time() + VS_RETRY_INTERVAL)
             log("VolleyStation: AES didn't accept the saved login. Sign in again at this window.")
             return
-        if word in ('integration_off', 'integration_denied'):
+        if word == 'integration_off':
             self._set(integration='off', last_error=None)
             log("VolleyStation: the integration is off for this event in AES, so there are no results to pull.")
+            return
+        if word == 'integration_denied':
+            # This AES account can't see the event's setting: not the same as off. Ask again later (the director may
+            # sign in with the event's own account).
+            self._set(last_error="this AES account can't see the event's VolleyStation setting",
+                      next_pull=time.time() + VS_DENIED_RETRY_INTERVAL)
+            log("VolleyStation: AES won't tell this account whether the event's VolleyStation integration is on. "
+                "Sign in with the event's AES account (F, then S). Asking again in "
+                f"{VS_DENIED_RETRY_INTERVAL // 60} minutes.")
             return
         if word != 'results':
             detail = result.get('detail')
@@ -2819,9 +2838,20 @@ def forget_aes_login():
         return False
 
 
+# One AES sync-service session at a time from this laptop: a publish, a sign-in check and a VolleyStation pull use the
+# same login, and are never signed in together (phase 5). Not the host's write_lock, so a pull or a publish never holds
+# up a batch.
+AES_SESSION_LOCK = threading.Lock()
+
+
 def bridge_aes(bridge_exe, request):
     """Run AESBridge.exe --publish-json with `request` (holding the login) on stdin. Returns its result line
-    ({'ok', 'result', 'bytes', 'detail'}). Never logs the request."""
+    ({'ok', 'result', 'bytes', 'detail'}). Never logs the request. Holds AES_SESSION_LOCK while it runs."""
+    with AES_SESSION_LOCK:
+        return _bridge_aes(bridge_exe, request)
+
+
+def _bridge_aes(bridge_exe, request):
     try:
         ensure_data_dir()
         # cwd data/: AES's connection class writes its own errors.log into the working folder.

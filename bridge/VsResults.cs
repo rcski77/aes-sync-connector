@@ -76,6 +76,22 @@ static class VsResults
         return 0;
     }
 
+    // --score-times <file.vsf>: each match's id and LastScoreDateTimeEntered as JSON lines (tests and checks of the
+    // finish times phase 5 writes; no names). No network, nothing written.
+    public static int RunScoreTimes(string[] args)
+    {
+        if (args.Length != 1 || !File.Exists(args[0])) { Console.Error.WriteLine("Usage: --score-times <file.vsf>"); return 2; }
+        TextWriter stdout = Console.Out;
+        AES.Scheduler.Model.SchedulerFile sf;
+        Console.SetOut(TextWriter.Null);
+        try { sf = HostBatch.LoadChecked(File.ReadAllBytes(args[0]), Path.GetFileName(args[0])); }
+        finally { Console.SetOut(stdout); }
+        if (sf == null) return 1;
+        foreach (AES.Scheduler.Model.Match m in sf.Event.Matches)
+            stdout.WriteLine("{\"matchId\": " + m.MatchID + ", \"lastScoreDateTimeEntered\": " + Q(m.LastScoreDateTimeEntered) + "}");
+        return 0;
+    }
+
     public static int RunJson(string[] args)
     {
         if (args.Length != 0) { Console.Error.WriteLine("Usage: --vs-results-json  (reads one JSON object on stdin)"); return 2; }

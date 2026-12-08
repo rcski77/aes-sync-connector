@@ -226,9 +226,13 @@ With the Scheduler closed nothing pulls VolleyStation's finished results into th
 only what the file holds. `VsResultsPuller` (own thread, started with the other hosting threads):
 - Skips a hand-built event (no AES event id; the Scheduler doesn't ask either). Otherwise, while hosting, signed in
   (the publisher's saved login) and not in a conflict: the first pull asks whether the event's VolleyStation
-  integration is on (`checkIntegration`, once per hosting start; off or denied = no pulls until hosting restarts; a
-  failed ask is asked again), then `GetVolleyStationMatchResults` every `VS_PULL_INTERVAL` (180 s; 60 s after a
-  failure) through `AESBridge.exe --vs-results-json` (login on stdin, `bridge_vs_results`).
+  integration is on (`checkIntegration`, once per hosting start; off = no pulls until hosting restarts; a failed ask
+  is asked again; `integration_denied`, AES won't tell this account, is not off: `integration` stays null and it is
+  asked again every `VS_DENIED_RETRY_INTERVAL`, 10 min), then `GetVolleyStationMatchResults` every `VS_PULL_INTERVAL`
+  (180 s; 60 s after a failure) through `AESBridge.exe --vs-results-json` (login on stdin, `bridge_vs_results`).
+- `AES_SESSION_LOCK`: `bridge_aes` (publish, sign-in check) and `bridge_vs_results` each hold it for the whole bridge
+  run, so this laptop never has two AES sessions with the same login at once. Not `write_lock`: a pull never holds up
+  a batch.
 - `vs_decide` (pure) against the working copy's parse, with the last result taken per match from
   `data/versions/vs_results.json` (`VsResultsStore`; another event's is put aside with its versions, and a new `file`
   version forgets it): skips `Undecided`, unknown matches and other events; drops 0-0 sets; takes the newest of a
@@ -240,6 +244,9 @@ only what the file holds. `VsResultsPuller` (own thread, started with the other 
   a score batch (no version; `batches.jsonl`; `set_latest`; a snapshot). A change AES refuses is remembered with
   `refused` (not retried until VolleyStation's result changes) and the rest applied. Applied over a score staff had
   changed = an override (`corrected` / `entered`), reported so the dashboard posts a feed card.
+- A first result's change carries `scoredAt` (VolleyStation's `UpdatedDate`): the bridge writes it as the match's
+  `LastScoreDateTimeEntered` after AES's MatchData handler (in AES's own `DateTime.ToString()` form, laptop clock), only
+  for a time with an explicit zone within a day of now; otherwise AES's "now" stays. Corrections keep AES's "now".
 - Report: `vsResults` (`integration`, `lastPullAt`, `lastPullResult`, `lastPullCount`, `applied`, `lastAppliedAt`,
   `lastError`, `overrides` newest first, at most 20; scores as text, never a name). Capability `vs_results`.
 - `python aes_monitor.py --vs-probe <file.vsf> [--pulls N] [--every S]`: read-only check against a real event: a copy

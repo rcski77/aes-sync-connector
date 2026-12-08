@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -39,7 +40,8 @@ class DecideTests(unittest.TestCase):
         d = am.vs_decide([result(-1, [(25, 20), (25, 18)])], work(match(-1)), {}, 45031)
         self.assertEqual(len(d['changes']), 1)
         change, summary, mid, entry, override = d['changes'][0]
-        self.assertEqual(change, {'op': 'score', 'match': -1, 'sets': [[25, 20], [25, 18]], 'outcome': 'FirstTeamWon'})
+        self.assertEqual(change, {'op': 'score', 'match': -1, 'sets': [[25, 20], [25, 18]], 'outcome': 'FirstTeamWon',
+                                  'scoredAt': '2026-12-11T14:00:00'})
         self.assertIsNone(override)
         self.assertIn('25-20, 25-18', summary)
         self.assertEqual(entry['updatedDate'], '2026-12-11T14:00:00')
@@ -133,7 +135,8 @@ class DecideTests(unittest.TestCase):
                           result(-2, [(25, 0), (25, 0)], outcome='SecondTeamForfeit')],
                          work(match(-1), match(-2)), {}, 45031)
         c = {ch[2]: ch[0] for ch in d['changes']}
-        self.assertEqual(c[-1], {'op': 'score', 'match': -1, 'sets': [], 'outcome': 'SecondTeamForfeit'})
+        self.assertEqual(c[-1], {'op': 'score', 'match': -1, 'sets': [], 'outcome': 'SecondTeamForfeit',
+                                 'scoredAt': '2026-12-11T14:00:00'})
         self.assertEqual(c[-2]['sets'], [[25, 0], [25, 0]])
 
     def test_zero_zero_sets_are_dropped(self):
@@ -144,7 +147,7 @@ class DecideTests(unittest.TestCase):
         r = result(-1, [(25, 20), (25, 18)], first='Dos', second='Uno')  # VolleyStation lists Dos first
         d = am.vs_decide([r], work(match(-1)), {}, 45031)
         self.assertEqual(d['changes'][0][0], {'op': 'score', 'match': -1, 'sets': [[20, 25], [18, 25]],
-                                               'outcome': 'SecondTeamWon'})
+                                               'outcome': 'SecondTeamWon', 'scoredAt': '2026-12-11T14:00:00'})
 
     def test_unknown_team_names_follow_aes(self):
         r = result(-1, [(25, 20), (25, 18)], first='Someone', second='Else')
@@ -157,11 +160,99 @@ class DecideTests(unittest.TestCase):
         d = am.vs_decide([new, old], work(match(-1)), {}, 45031)
         self.assertEqual(d['changes'][0][0]['sets'], [[25, 20], [25, 23]])
 
+    def test_finish_time_only_on_first_apply(self):
+        r1 = result(-1, [(25, 20), (25, 18)], updated='2026-12-11T14:00:00Z')
+        first = am.vs_decide([r1], work(match(-1)), {}, 45031)['changes'][0]
+        self.assertEqual(first[0]['scoredAt'], '2026-12-11T14:00:00Z')
+        r2 = result(-1, [(25, 20), (25, 23)], updated='2026-12-11T14:05:00Z')
+        again = am.vs_decide([r2], work(match(-1, outcome='FirstTeamWon', sets=[(25, 20), (25, 18)])),
+                             {'-1': first[3]}, 45031)['changes'][0]
+        self.assertNotIn('scoredAt', again[0])  # a correction keeps AES's own time
+        self.assertNotIn('scoredAt', am.vs_decide([result(-1, [(25, 1)], updated=None)], work(match(-1)), {},
+                                                  45031)['changes'][0][0])
+
     def test_dates(self):
         self.assertTrue(am._vs_newer('2026-12-11T14:05:00.1230000', '2026-12-11T14:05:00'))
         self.assertFalse(am._vs_newer('2026-12-11T14:00:00Z', '2026-12-11T14:05:00Z'))
         self.assertIsNone(am._vs_newer(None, '2026-12-11T14:05:00'))
         self.assertTrue(am._vs_newer('2026-12-11T14:05:00-05:00', '2026-12-11T14:05:00Z'))
+
+
+class SessionLockTests(unittest.TestCase):
+    """A publish and a VolleyStation pull use the same AES login: never two sessions at once."""
+
+    def test_publish_and_pull_never_overlap(self):
+        active, peak, lock = [0], [0], threading.Lock()
+
+        class Done:
+            returncode = 0
+            stdout = b'{"ok": true, "result": "results"}'
+            stderr = b''
+
+        def fake_run(*args, **kwargs):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.05)
+            with lock:
+                active[0] -= 1
+            return Done()
+
+        old = am.subprocess.run
+        am.subprocess.run = fake_run
+        try:
+            threads = [threading.Thread(target=am.bridge_aes, args=('x.exe', {'action': 'publish'})) for _ in range(3)] + \
+                      [threading.Thread(target=am.bridge_vs_results, args=('x.exe', {'eventId': 1})) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            am.subprocess.run = old
+        self.assertEqual(peak[0], 1)
+
+    def test_bridge_vs_results_holds_the_lock(self):
+        seen = []
+        old = am._bridge_vs_results
+        am._bridge_vs_results = lambda exe, req: seen.append(am.AES_SESSION_LOCK.locked()) or {'result': 'results'}
+        try:
+            am.bridge_vs_results('x.exe', {})
+        finally:
+            am._bridge_vs_results = old
+        self.assertEqual(seen, [True])
+
+
+class PullTests(unittest.TestCase):
+    """VsResultsPuller.pull's handling of the bridge's words (no bridge run)."""
+
+    def setUp(self):
+        self.old = (am.bridge_vs_results, am.load_aes_login, am.log)
+        am.load_aes_login = lambda: ('e', 'p')
+        am.log = lambda msg: None
+        self.puller = am.VsResultsPuller(None, FakePublisher(), 'x.exe', store=None)
+        self.hosted = {'path': 'x.vsf', 'data': {'event': {'eventId': 45031}, 'matches': []}}
+
+    def tearDown(self):
+        am.bridge_vs_results, am.load_aes_login, am.log = self.old
+
+    def answer(self, line):
+        am.bridge_vs_results = lambda exe, req: dict(line)
+
+    def test_denied_is_not_off_and_asks_again(self):
+        self.answer({'ok': False, 'result': 'integration_denied', 'integration': False})
+        before = time.time()
+        self.puller.pull(self.hosted)
+        self.assertIsNone(self.puller.integration)  # not "off": asked again later
+        self.assertEqual(self.puller.last_result, 'integration_denied')
+        self.assertIn("can't see", self.puller.last_error)
+        self.assertGreaterEqual(self.puller.next_pull, before + am.VS_DENIED_RETRY_INTERVAL - 1)
+        fields = self.puller.report_fields()
+        self.assertIsNone(fields['vsResults'])  # no hosting key set in this bare test
+
+    def test_off_stops_pulling(self):
+        self.answer({'ok': True, 'result': 'integration_off', 'integration': False})
+        self.puller.pull(self.hosted)
+        self.assertEqual(self.puller.integration, 'off')
 
 
 # ── end to end through the bridge ────────────────────────────────────────────
@@ -281,6 +372,32 @@ class ApplyTests(unittest.TestCase):
         fields = self.puller.report_fields()['vsResults']
         self.assertEqual(fields['applied'], 4)
         self.assertEqual(len(fields['overrides']), 1)
+
+    def score_times(self):
+        import subprocess
+        out = subprocess.run([BRIDGE, '--score-times', self.host.store.latest_path()], capture_output=True, text=True)
+        return {r['matchId']: r['lastScoreDateTimeEntered'] for r in map(json.loads, out.stdout.splitlines())}
+
+    def test_finish_time_from_volleystation(self):
+        import datetime as dt
+        a, b, c = self.m
+        when = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=17)).replace(microsecond=0)
+        zoned = when.strftime('%Y-%m-%dT%H:%M:%S.0000000Z')
+        unzoned = when.strftime('%Y-%m-%dT%H:%M:%S.0000000')
+        old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.puller.apply([self.res(a, [(25, 20), (25, 18)], updated=zoned),
+                           self.res(b, [(25, 20), (25, 18)], updated=unzoned),
+                           self.res(c, [(25, 20), (25, 18)], updated=old)], self.event_id)
+        self.assertEqual(self.puller.applied, 3, self.puller.last_error)
+        times = self.score_times()
+        # AES's own form (DateTime.ToString() on this laptop's clock), from VolleyStation's time
+        expected = when.astimezone().replace(tzinfo=None)
+        got = dt.datetime.strptime(times[a['matchId']], '%m/%d/%Y %I:%M:%S %p')
+        self.assertEqual(got, expected)
+        # no zone, or more than a day away: AES's "now" stays
+        for m in (b, c):
+            t = dt.datetime.strptime(times[m['matchId']], '%m/%d/%Y %I:%M:%S %p')
+            self.assertLess(abs((t - dt.datetime.now()).total_seconds()), 120)
 
     def test_refused_result_is_not_retried(self):
         a = self.m[0]
