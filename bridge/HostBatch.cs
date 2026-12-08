@@ -389,8 +389,9 @@ static class HostBatch
 
     // A MatchData payload, the one AES's own score entry sends, through UpdateWithRemoteEntryData: outcome, sets and
     // LastScoreDateTimeEntered change together, and the match's work team is sent back unchanged (AES overwrites it).
-    // "outcome" (FirstTeamWon, SecondTeamWon or Tie) is optional; without it the winner comes from the sets. The sets
-    // given replace all of the match's sets (AES clears any slot past them).
+    // "outcome" (FirstTeamWon, SecondTeamWon or Tie) is optional; without it the winner comes from the sets. A forfeit
+    // (FirstTeamForfeit, SecondTeamForfeit) is taken as given, with any sets or none. The sets given replace all of
+    // the match's sets (AES clears any slot past them).
     static string Score(SchedulerFile sf, Dictionary<string, object> c)
     {
         int id = Int(c, "match");
@@ -409,7 +410,12 @@ static class HostBatch
             if (sf.UpdateWithRemoteEntryData(blank) == null) return "AES did not clear the score";
             return ScoreHolds(sf.GetMatchByID(id), Match.OutcomeType.Undecided, new List<int[]>());
         }
-        if (!(c.TryGetValue("sets", out object s) && s is object[] sets) || sets.Length == 0) return "\"sets\" must be [[ft, st], ...]";
+        // A forfeit (FirstTeamForfeit / SecondTeamForfeit, as VolleyStation results can carry: phase 5) may come with
+        // sets or none; AES's MatchData takes the outcome as given either way.
+        object outcomeValue = c.TryGetValue("outcome", out object ov) ? ov : null;
+        bool forfeit = outcomeValue is string ofs && (ofs == "FirstTeamForfeit" || ofs == "SecondTeamForfeit");
+        object[] sets = c.TryGetValue("sets", out object s) ? s as object[] : null;
+        if (sets == null || (sets.Length == 0 && !forfeit)) return "\"sets\" must be [[ft, st], ...]";
         var pairs = new List<int[]>();
         foreach (object set in sets)
         {
@@ -420,10 +426,13 @@ static class HostBatch
         if (pairs.Count > m.Sets.Length) return $"match {id} has only {m.Sets.Length} set(s)";
         int won1 = pairs.Count(p => p[0] > p[1]), won2 = pairs.Count(p => p[1] > p[0]);
         Match.OutcomeType outcome;
-        if (c.TryGetValue("outcome", out object o) && o != null)
+        if (forfeit)
+            outcome = (Match.OutcomeType)Enum.Parse(typeof(Match.OutcomeType), (string)outcomeValue);
+        else if (outcomeValue != null)
         {
+            object o = outcomeValue;
             if (!(o is string name) || !new[] { "FirstTeamWon", "SecondTeamWon", "Tie" }.Contains(name))
-                return "\"outcome\" must be FirstTeamWon, SecondTeamWon or Tie";
+                return "\"outcome\" must be FirstTeamWon, SecondTeamWon, Tie, FirstTeamForfeit or SecondTeamForfeit";
             outcome = (Match.OutcomeType)Enum.Parse(typeof(Match.OutcomeType), name);
             if ((outcome == Match.OutcomeType.FirstTeamWon && won1 <= won2) || (outcome == Match.OutcomeType.SecondTeamWon && won2 <= won1)
                 || (outcome == Match.OutcomeType.Tie && won1 != won2))
@@ -446,7 +455,24 @@ static class HostBatch
             payload.Add(p[1].ToString(CultureInfo.InvariantCulture));
         }
         if (sf.UpdateWithRemoteEntryData(payload.ToArray()) == null) return "AES did not apply the score";
-        return ScoreHolds(sf.GetMatchByID(id), outcome, pairs);
+        string held = ScoreHolds(sf.GetMatchByID(id), outcome, pairs);
+        if (held == null) StampScoredAt(sf.GetMatchByID(id), c);
+        return held;
+    }
+
+    // Phase 5: "scoredAt" (VolleyStation's UpdatedDate) replaces the "now" AES's MatchData handler just wrote into
+    // LastScoreDateTimeEntered, in the same form (the laptop's local clock, DateTime.ToString()), so the finish time
+    // is when VolleyStation finished the match, not when Relay Sync pulled it. Only for a time with an explicit zone
+    // (Z or an offset: no guessing which clock it is on), within a day of now, and only where AES wrote one (a score
+    // with sets). Anything else keeps AES's own value. Not part of the verified snapshot: it's display text.
+    static void StampScoredAt(Match m, Dictionary<string, object> c)
+    {
+        if (m == null || string.IsNullOrEmpty(m.LastScoreDateTimeEntered)) return;
+        if (!(c.TryGetValue("scoredAt", out object v) && v is string text)) return;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(text.Trim(), @"(Z|[+-]\d\d:?\d\d)$")) return;
+        if (!DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset at)) return;
+        if (Math.Abs((DateTimeOffset.Now - at).TotalHours) > 24) return;
+        m.LastScoreDateTimeEntered = at.ToLocalTime().DateTime.ToString();
     }
 
     static string ScoreHolds(Match m, Match.OutcomeType outcome, List<int[]> pairs)

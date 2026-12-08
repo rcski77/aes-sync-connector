@@ -46,6 +46,11 @@ Running without AES Scheduler (Host in Relay)
   Relay Sync stops and the Settings screen asks whether to keep Relay's copy or
   start over from your file.
 
+  VolleyStation: if the event's VolleyStation integration is on in AES, Relay
+  Sync brings VolleyStation's finished results into its copy every 3 minutes
+  (what AES Scheduler's Sync Scores does), so they reach AES's results site with
+  the next publish. Only new or changed results are taken.
+
 Leave the "app" and "data" folders alone. They hold the files Relay Sync needs
 and the working files it creates the first time it runs.
 

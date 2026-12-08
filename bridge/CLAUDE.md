@@ -36,7 +36,20 @@ AESBridge.exe --host-apply <in.vsf> <out.vsf> <changes.json> <out.json>
 AESBridge.exe --publish <file.vsf> --key <ServerSafeKey> [--force-results-import]
                                                     # by hand: publish to AES's servers like Update Now (asks for the AES login)
 AESBridge.exe --publish-json                        # Relay Sync: sign-in check or publish; one JSON object on stdin, one JSON line out
+AESBridge.exe --vs-results-json                     # Relay Sync: VolleyStation finished results; JSON on stdin, one JSON line out
+AESBridge.exe --vs-results-file <raw.json>          # tests: the same line from a recorded server answer
+AESBridge.exe --score-times <file.vsf>              # checks: each match's id and LastScoreDateTimeEntered, one JSON line each
 ```
+`--vs-results-json` (`VsResults.cs`, Relay hosting phase 5) reads `{"email", "password", "eventId", "checkIntegration",
+"pull", "rawFile"}` from stdin only, signs in to the sync service, asks `RequestEventVolleystationIntegration` (when
+`checkIntegration`), sends `GetVolleyStationMatchResults`, and reads the answer with AES's own Newtonsoft and
+`VolleyStationMatchResultsDto`, as `NetworkControl` does. One line out: `{"ok", "result", "integration", "count",
+"results": [{"matchResultId", "matchId", "eventId", "firstTeamId", "firstTeamName", "secondTeamId", "secondTeamName",
+"outcome", "sets": [[score, opposite], ...], "orders", "updatedDate"}], "detail"}`; `result` is `results`,
+`integration_off`, `sign_in_invalid`, `sign_in_failed`, `integration_denied`, `integration_failed`, `results_denied`,
+`results_failed`, `bad_answer`, `bad_command`, `connection_closed`, `no_answer`, `connect_failed`, `version_refused`,
+`bad_input` or `error`. Never the credentials. No file is written but the optional `rawFile` (the server's JSON as
+received, for recording test data).
 `--publish-json` reads `{"action": "signin"|"publish", "email", "password", "file", "key", "forceResultsImport"}`
 from stdin only (never the command line or the environment) and prints one line `{"ok", "result", "bytes",
 "detail"}` that never holds the credentials. `result`: `signed_in`, `published`, `sign_in_invalid`, `sign_in_failed`,
@@ -60,7 +73,9 @@ edited model; then `<out.json>` gets the parse (`BuildJson`, as `--vsf`). Any fa
 line on stdout, exit 0 (2 for arguments): `{"ok": true, "format", "supported", "changed"}` or `{"ok": false,
 "reason": "bad_input"|"refused_format"|"load_failed"|"rejected"|"verify_failed"|"error", "index" (rejected: the
 0-based change refused), "error", "format", "supported"}`. `score` takes an optional `outcome` (`FirstTeamWon`,
-`SecondTeamWon`, `Tie`, checked against the sets) and keeps the match's work team. No network.
+`SecondTeamWon`, `Tie`, checked against the sets; `FirstTeamForfeit`, `SecondTeamForfeit` taken as given, with sets
+or `[]`) and keeps the match's work team. `scoredAt` (optional, ISO with Z or an offset, within a day of now) then
+replaces the `LastScoreDateTimeEntered` AES's handler wrote, in the same form. No network.
 
 `--host-batch` and `--plays` are in `HostBatch.cs` (headless host-loop spike; see
 `docs/WRITE_BACK_EDITOR_SCOPING.md`, "Headless host loop"). They never open a network
