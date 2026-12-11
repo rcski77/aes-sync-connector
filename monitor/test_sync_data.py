@@ -191,13 +191,14 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(self.answer_exists())
         at = am._parse_iso(f['at'])
         self.assertAlmostEqual((am._parse_iso(f['expiresAt']) - at).total_seconds(), 900, delta=1)
-        # An Apply made before this preview (an old click) is ignored, and handled.
-        self.host.sync_data_apply_requested = iso(at - datetime.timedelta(minutes=5))
+        req = am._parse_iso(f['requestHandled'])
+        # An Apply made before this preview's request (an old click) is ignored, and handled.
+        self.host.sync_data_apply_requested = iso(req - datetime.timedelta(minutes=5))
         self.runner.step()
         self.assertEqual(self.fields()['state'], 'preview')
         self.assertEqual(self.fields()['applyHandled'], self.host.sync_data_apply_requested)
         # A new Apply applies it.
-        self.host.sync_data_apply_requested = iso(at + datetime.timedelta(seconds=20))
+        self.host.sync_data_apply_requested = iso(req + datetime.timedelta(seconds=20))
         self.runner.step()
         f = self.fields()
         self.assertEqual((f['state'], f['result'], f['version']), ('done', 'applied', 2))
@@ -206,23 +207,56 @@ class FlowTests(unittest.TestCase):
                          ['Synchronized with AES: 1 jersey number, 1 team kept'])
         self.assertFalse(self.answer_exists())
 
-    def test_kept_team_alone_is_asked_then_up_to_date(self):
+    def test_kept_team_alone_is_up_to_date_without_asking(self):
         kept = summary(teamsKept=[{'team': 'Uno', 'division': '15 Open', 'reason': 'dropped', 'play': 'Round 1 Pool 3'}])
-        self.preview = {'ok': True, 'result': 'up_to_date', 'needsConfirm': True, 'summary': kept}
+        self.preview = {'ok': True, 'result': 'up_to_date', 'needsConfirm': False, 'summary': kept}
         self.runner.step()
         self.request()
-        self.assertEqual(self.fields()['state'], 'preview')
-        self.host.sync_data_apply_requested = iso(datetime.datetime.now(UTC) + datetime.timedelta(seconds=3))
-        self.apply_result = {'ok': True, 'result': 'up_to_date', 'needsConfirm': True, 'summary': kept}
-        self.runner.step()
         f = self.fields()
-        self.assertEqual((f['state'], f['result'], f['version']), ('done', 'up_to_date', None))
+        self.assertEqual((f['state'], f['result'], f['version'], f['needsConfirm']), ('done', 'up_to_date', None, False))
         self.assertEqual(f['summary']['teamsKept'][0]['team'], 'Uno')
+        self.assertEqual(self.merges, ['preview'])
         self.assertEqual(self.host.store.latest_number(), 1)
+        self.assertFalse(self.answer_exists())
+
+    def skewed(self, minutes):
+        """A preview whose request stamp is the dashboard's clock, `minutes` ahead of the laptop's (negative: the
+        laptop is ahead)."""
+        self.needs_confirm_at(iso(datetime.datetime.now(UTC) + datetime.timedelta(minutes=minutes)))
+        self.assertEqual(self.fields()['state'], 'preview')
+        return am._parse_iso(self.host.sync_data_requested)
+
+    def needs_confirm_at(self, stamp):
+        self.preview = {'ok': True, 'result': 'changes', 'needsConfirm': True, 'summary': summary(
+            teamsAdded=[{'team': 'Tres', 'division': '15 Open'}])}
+        self.runner.step()
+        self.request(stamp)
+
+    def test_apply_with_the_laptop_clock_ahead(self):
+        req = self.skewed(-10)
+        self.host.sync_data_apply_requested = iso(req + datetime.timedelta(seconds=3))
+        self.runner.step()
+        self.assertEqual((self.fields()['state'], self.fields()['result']), ('done', 'applied'))
+
+    def test_apply_with_the_laptop_clock_behind(self):
+        req = self.skewed(10)
+        self.host.sync_data_apply_requested = iso(req - datetime.timedelta(seconds=1))  # an older click: ignored
+        self.runner.step()
+        self.assertEqual(self.fields()['state'], 'preview')
+        self.host.sync_data_apply_requested = iso(req + datetime.timedelta(seconds=3))
+        self.runner.step()
+        self.assertEqual((self.fields()['state'], self.fields()['result']), ('done', 'applied'))
+
+    def test_discard_with_the_laptop_clock_ahead_or_behind(self):
+        for minutes in (-10, 10):
+            req = self.skewed(minutes)
+            self.host.sync_data_discard_requested = iso(req + datetime.timedelta(seconds=3))
+            self.runner.step()
+            self.assertEqual((self.fields()['state'], self.fields()['result']), ('done', 'discarded'), minutes)
 
     def test_discard(self):
         self.needs_confirm()
-        at = am._parse_iso(self.fields()['at'])
+        at = am._parse_iso(self.fields()['requestHandled'])
         self.host.sync_data_discard_requested = iso(at + datetime.timedelta(seconds=5))
         self.runner.step()
         f = self.fields()
@@ -244,7 +278,8 @@ class FlowTests(unittest.TestCase):
         f = self.fields()
         self.assertEqual((f['state'], f['result']), ('done', 'expired'))
         self.assertFalse(self.answer_exists())
-        self.host.sync_data_apply_requested = iso(expires)
+        self.host.sync_data_apply_requested = iso(am._parse_iso(self.fields()['requestHandled']) +
+                                                  datetime.timedelta(minutes=16))
         self.runner.step()
         self.assertEqual(self.merges, ['preview'])
 
@@ -300,7 +335,7 @@ class FlowTests(unittest.TestCase):
     def test_conflict_at_apply(self):
         self.needs_confirm()
         self.host.conflict = {'at': 0, 'sha': 'x'}
-        self.host.sync_data_apply_requested = iso(datetime.datetime.now(UTC) + datetime.timedelta(seconds=3))
+        self.host.sync_data_apply_requested = '2026-12-11T14:00:03.000Z'
         self.runner.step()
         self.assertEqual((self.fields()['state'], self.fields()['result']), ('failed', 'error'))
         self.assertEqual(self.merges, ['preview'])
@@ -308,7 +343,7 @@ class FlowTests(unittest.TestCase):
     def test_apply_waits_for_a_batch(self):
         """Apply takes the host's write lock, so it never runs while a batch is being applied."""
         self.needs_confirm()
-        self.host.sync_data_apply_requested = iso(datetime.datetime.now(UTC) + datetime.timedelta(seconds=3))
+        self.host.sync_data_apply_requested = '2026-12-11T14:00:03.000Z'
         order = []
         self.host.write_lock.acquire()
         t = threading.Thread(target=lambda: (self.runner.step(), order.append('sync')))
@@ -459,10 +494,10 @@ class BridgeTests(unittest.TestCase):
             a[5] = [e for e in a[5] if e[0] != entry[0]]
             a[7] = [r for r in a[7] if r[1] != entry[0]]
             a[3] = [t for t in a[3] if t[0] != team[0]]
-        # Alone it changes nothing, but the director is asked (and told).
+        # Alone it changes nothing: up to date, nothing to ask, the summary still names it.
         out = self.preview(drop)
         self.assertEqual(out['result'], 'up_to_date')
-        self.assertTrue(out['needsConfirm'])
+        self.assertFalse(out['needsConfirm'])
         self.assertEqual([(k['team'], k['reason']) for k in out['summary']['teamsKept']], [(team[1], 'dropped')])
 
         _, _, other = next((e, t, r) for e, t, _ in self.pooled[2:] for r in self.players_of(self.base, e[0]))
@@ -512,7 +547,7 @@ class BridgeTests(unittest.TestCase):
         kept = out['summary']['teamsKept']
         self.assertEqual([(k['team'], k['reason']) for k in kept], [(team[1], 'moved')])
         self.assertEqual(out['result'], 'up_to_date')  # kept where it is: nothing else changes
-        self.assertTrue(out['needsConfirm'])
+        self.assertFalse(out['needsConfirm'])
         self.assertEqual(out['summary']['teamsMoved'], [])
 
     def test_team_re_entered_under_a_new_entry_is_kept_under_its_old_one(self):
@@ -529,19 +564,21 @@ class BridgeTests(unittest.TestCase):
         out = self.preview(edit)
         self.assertEqual([(k['team'], k['reason']) for k in out['summary']['teamsKept']], [(team[1], 'moved')])
         self.assertEqual(out['result'], 'up_to_date', out)  # same entry, same roster: nothing else changes
+        self.assertFalse(out['needsConfirm'])
         self.assertEqual(out['summary']['teamsAdded'], [])
 
     def test_unscheduled_team_dropped_is_removed_and_asked(self):
         """A team in no pool or bracket is removed (teamsRemoved); one AES's model finds in a play is kept. Either way
         the director is asked. (The parse's pools can miss a team the bridge's own check finds: a team without a
-        usable code. Then the dropped team is kept.)"""
+        usable code. Then the dropped team is kept, and with nothing else changed there's nothing to ask.)"""
         pooled = {e[0] for e, _, _ in self.pooled}
         loose = [e for e in self.base[5] if e[0] not in pooled]
         if not loose:
             self.skipTest('every team in the test file is in a pool or bracket')
         out = self.preview(lambda a: a.__setitem__(5, [e for e in a[5] if e[0] != loose[0][0]]))
         self.assertEqual(len(out['summary']['teamsRemoved']) + len(out['summary']['teamsKept']), 1, out)
-        self.assertTrue(out['needsConfirm'])
+        self.assertEqual(out['needsConfirm'], bool(out['summary']['teamsRemoved']))
+        self.assertEqual(out['result'], 'changes' if out['summary']['teamsRemoved'] else 'up_to_date')
 
     def test_rename_and_repeat(self):
         entry, team, row = self.player_row(self.base)

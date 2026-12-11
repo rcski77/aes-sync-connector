@@ -2766,11 +2766,12 @@ class VsResultsPuller:
 #      into data/sync_answer.json (personal data, as the .vsf has: it never leaves this laptop);
 #   2. previews AES's merge on the working copy (--sync-preview, nothing written). The bridge puts back every team
 #      already in a pool or bracket that the answer drops or moves, so the merge keeps it where it plays;
-#   3. nothing changed: "up_to_date", no version. Only rosters, names and clubs changed: applied at once. Teams
-#      added, kept, removed or moved, divisions or event details changed (needsConfirm; a kept team is always asked
-#      about, even when nothing else changes, and Apply then finds it up to date): it waits for Apply or Discard
-#      on the dashboard (syncDataApplyRequestedAt / syncDataDiscardRequestedAt; one older than the preview is
-#      ignored), at most SYNC_PREVIEW_MINUTES, then the answer expires;
+#   3. nothing changed: "up_to_date", no version (teams or divisions kept with nothing else changed included: the
+#      file already has them; the summary names them). Only rosters, names and clubs changed: applied at once. Teams
+#      added, kept, removed or moved, divisions or event details changed along with a change (needsConfirm): it waits
+#      for Apply or Discard on the dashboard (syncDataApplyRequestedAt / syncDataDiscardRequestedAt; only a stamp
+#      later than the syncDataRequestedAt that started this preview counts: both are the dashboard's clock, so the
+#      laptop's clock doesn't matter), at most SYNC_PREVIEW_MINUTES, then the answer expires;
 #   4. Apply re-runs the merge on the working copy as it is then (--sync-apply: saved, verified by reload), under the
 #      host's write_lock like a change batch, and keeps it as a version ("Synchronized with AES: 3 jersey numbers, 1
 #      player added"). The next publish puts it online.
@@ -2859,14 +2860,16 @@ def _parse_iso(value):
         return None
 
 
-def _stamp_not_before(stamp, at):
-    """True when request `stamp` (ISO) was made at or after `at` (datetime). An unreadable stamp counts as older."""
-    t = _parse_iso(stamp)
-    if t is None or at is None:
-        return False
-    if t.tzinfo is None:
-        t = t.replace(tzinfo=datetime.timezone.utc)
-    return t >= at - datetime.timedelta(seconds=2)  # the dashboard's clock may be a little behind
+def _stamp_after(stamp, request):
+    """True when dashboard stamp `stamp` is later than dashboard stamp `request` (both ISO, the dashboard's clock, so
+    the laptop's clock never enters into it). Either unreadable: False."""
+    def utc(value):
+        t = _parse_iso(value)
+        if t is not None and t.tzinfo is None:
+            t = t.replace(tzinfo=datetime.timezone.utc)
+        return t
+    t, r = utc(stamp), utc(request)
+    return t is not None and r is not None and t > r
 
 
 SYNC_FAILURES = ('not_signed_in', 'sign_in_invalid', 'sign_in_failed', 'sync_denied', 'sync_failed', 'no_answer',
@@ -2910,6 +2913,7 @@ class SyncDataRunner:
             self.needs_confirm = False
             self.expires_at = None
             self.summary = None
+            self.preview_request = None  # the syncDataRequestedAt that started the preview waiting
 
     @staticmethod
     def empty_fields():
@@ -2968,13 +2972,13 @@ class SyncDataRunner:
         if host.sync_data_discard_requested and host.sync_data_discard_requested != self.discard_handled:
             stamp = host.sync_data_discard_requested
             self._set(discard_handled=stamp, at=self.at)
-            if self.state == 'preview' and _stamp_not_before(stamp, self.at):
+            if self.state == 'preview' and _stamp_after(stamp, self.preview_request):
                 log("Synchronize data: discarded on the dashboard; nothing changed.")
                 self._finish('done', 'discarded', summary=self.summary)
         if host.sync_data_apply_requested and host.sync_data_apply_requested != self.apply_handled:
             stamp = host.sync_data_apply_requested
             self._set(apply_handled=stamp, at=self.at)
-            if self.state == 'preview' and _stamp_not_before(stamp, self.at):
+            if self.state == 'preview' and _stamp_after(stamp, self.preview_request):
                 self.apply(hosted)
             else:
                 log("Synchronize data: an Apply with no preview waiting (or older than it) was ignored.")
@@ -3032,8 +3036,8 @@ class SyncDataRunner:
             self._merge_failed('preview', preview)
             return
         summary = preview.get('summary')
-        if preview.get('result') == 'up_to_date' and not preview.get('needsConfirm'):
-            log("Synchronize data: already up to date; nothing changed.")
+        if preview.get('result') == 'up_to_date':
+            log("Synchronize data: already up to date; nothing changed." + self._kept_note(summary))
             self._finish('done', 'up_to_date', summary=summary)
             return
         if not preview.get('needsConfirm'):
@@ -3041,7 +3045,8 @@ class SyncDataRunner:
             return
         now = datetime.datetime.now(datetime.timezone.utc)
         self._set(state='preview', result='preview', detail=None, summary=summary, needs_confirm=True,
-                  expires_at=now + datetime.timedelta(minutes=SYNC_PREVIEW_MINUTES), at=now)
+                  expires_at=now + datetime.timedelta(minutes=SYNC_PREVIEW_MINUTES), at=now,
+                  preview_request=self.request_handled)
         log(f"Synchronize data: {sync_label(summary)[len('Synchronized with AES: '):]} - waiting for Apply or Discard "
             f"on the dashboard ({SYNC_PREVIEW_MINUTES} minutes)." + self._kept_note(summary))
 

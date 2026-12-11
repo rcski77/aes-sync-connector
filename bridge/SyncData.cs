@@ -42,8 +42,9 @@
  *   and, beyond the dashboard's contract: teamsRemoved: [{team, division}] (not in a pool or bracket),
  *   teamsMoved: [{team, from, to}] (not in a pool or bracket), divisionsKept: [{division, reason}],
  *   otherChanges: N (staff, users' details, officials, conflicts, images, club contacts, ages and genders)
- * needsConfirm: teamsKept or divisionsKept has anything (even when nothing else changes: result up_to_date), or the
- *   file changes and teamsAdded, divisions, eventChanged, teamsRemoved or teamsMoved has anything.
+ * needsConfirm: the file changes and teamsAdded, teamsKept, divisions, eventChanged, teamsRemoved, teamsMoved or
+ *   divisionsKept has anything. Kept teams or divisions alone change nothing (the file already has them): up_to_date,
+ *   needsConfirm false, the summary still naming them.
  * --sync-apply writes nothing when nothing changed (up_to_date); otherwise saves <out.vsf>, reloads it, checks the
  * reload holds exactly the merged model and that no match or pool/bracket slot changed (only AES's display text may),
  * and writes the parse to <out.json> (as --vsf). Any failure deletes both. Exit 0 whatever the result; 2 for arguments.
@@ -660,10 +661,10 @@ static class SyncData
         int listed = jersey.Count + added.Count + removed.Count + teamsChanged.Count + teamsAdded.Count + teamsRemoved.Count +
                      teamsMoved.Count + divAdded.Count + divChanged.Count + eventChanged.Count + other;
         if (changed && listed == 0) other = 1;
-        // Kept teams and divisions change nothing by themselves, but the director is always asked about them (the
-        // dashboard's contract), even when nothing else changes: an Apply then finds the file up to date.
-        confirm = kept.Count + divisionsKept.Count > 0 || changed && teamsAdded.Count + divAdded.Count + divChanged.Count +
-                  eventChanged.Count + teamsRemoved.Count + teamsMoved.Count > 0;
+        // Kept teams and divisions change nothing by themselves (the file already has them): with nothing else changed
+        // there is nothing to apply, so nothing to ask. Along with a change, they're part of what the director confirms.
+        confirm = changed && teamsAdded.Count + kept.Count + divAdded.Count + divChanged.Count + eventChanged.Count +
+                  teamsRemoved.Count + teamsMoved.Count + divisionsKept.Count > 0;
         return "{\"jerseyNumbers\": " + Counted(jersey) + ", \"playersAdded\": " + Counted(added) +
                ", \"playersRemoved\": " + Counted(removed) + ", \"teamsChanged\": " + List(teamsChanged) +
                ", \"teamsAdded\": " + List(teamsAdded) + ", \"teamsKept\": " + List(teamsKept) +

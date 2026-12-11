@@ -264,17 +264,19 @@ thread) does it while hosting, on the dashboard's request. Contract: the dashboa
 `docs/plans/relay-hosting-plan.md`, "Synchronize data".
 - **Stamps** on the `/hosting` answer: `syncDataRequestedAt`, `syncDataApplyRequestedAt`, `syncDataDiscardRequestedAt`
   (`RelayHost.sync_data_*`). A stamp not yet handled is a new request; the ones there when hosting starts count as
-  handled (`SyncDataRunner.reset`). Apply and Discard act only on the preview that is waiting, and one older than the
-  preview's `at` (2 s grace for clocks) is ignored, though reported as handled.
+  handled (`SyncDataRunner.reset`). Apply and Discard act only on the preview that is waiting, and only a stamp later
+  than the `syncDataRequestedAt` that started it (`preview_request`; both the dashboard's clock, so a laptop clock that
+  is off doesn't matter) counts; an older one is ignored, though reported as handled. `at` and `expiresAt` are the
+  laptop's clock, for display and the 15-minute expiry only.
 - **Pull**: `bridge_sync_data` runs `AESBridge.exe --sync-data-json` (login on stdin, `AES_SESSION_LOCK` like a publish
   or a VolleyStation pull) and the answer goes to `data/sync_answer.json` (players' names, officials' addresses: the
   same personal data the .vsf holds; it never leaves the laptop). A hand-built event: `no_event_id`. No saved login:
   `not_signed_in`. `sign_in_invalid` forgets the saved login, as the publisher does.
-- **Preview**: `--sync-preview current.vsf sync_answer.json` (nothing written). `up_to_date` with nothing to ask:
-  done, no version. Changes with no `needsConfirm` (rosters, jersey numbers, team names, codes, clubs, other details):
-  applied at once. `needsConfirm` (teams added, kept, removed or moved, divisions or event details changed): state
-  `preview` until Apply, Discard or `SYNC_PREVIEW_MINUTES` (15) pass (`expired`). A kept team is always asked about,
-  even when nothing else changes; Apply then ends `up_to_date`.
+- **Preview**: `--sync-preview current.vsf sync_answer.json` (nothing written). `up_to_date`: done, no version, never
+  asked (kept teams or divisions with nothing else changed included: the file already has them; the summary names
+  them). Changes with no `needsConfirm` (rosters, jersey numbers, team names, codes, clubs, other details): applied at
+  once. `needsConfirm` (the file changes and teams are added, kept, removed or moved, or divisions or event details
+  change): state `preview` until Apply, Discard or `SYNC_PREVIEW_MINUTES` (15) pass (`expired`).
 - **Apply**: under the host's `write_lock` (never racing a batch or a VolleyStation apply), `--sync-apply` re-runs the
   merge on the working copy as it is then (saved, verified by reload, parse written), `VersionStore.apply_batch(...,
   keep_version=True)` makes it a version (kind `batch`, change line `sync_label`: "Synchronized with AES: 3 jersey

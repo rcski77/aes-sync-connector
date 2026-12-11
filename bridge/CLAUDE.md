@@ -65,7 +65,9 @@ change (`HostBatch.Snapshot`, display text aside). One line: `{"ok", "result": "
 teamsAdded: [{team, division}], teamsKept: [{team, division, reason: dropped|moved, play}], divisions: {added, changed},
 eventChanged, teamsRemoved, teamsMoved, divisionsKept, otherChanges}, "format", "supported"}` or `{"ok": false, "reason":
 bad_answer|refused_format|load_failed|rejected|verify_failed|error, "error"}`. Players only in the player counts (staff
-changes are `otherChanges`). `--sync-apply` writes nothing for `up_to_date`; otherwise saves, reloads (must equal the
+changes are `otherChanges`). `needsConfirm`: the file changes and `teamsAdded`, `teamsKept`, `divisions`,
+`eventChanged`, `teamsRemoved`, `teamsMoved` or `divisionsKept` has anything; kept teams alone are `up_to_date`, not
+asked. `--sync-apply` writes nothing for `up_to_date`; otherwise saves, reloads (must equal the
 merged model), writes the parse to `<out.json>` like `--vsf`, and deletes both outputs on any failure. No network.
 `--vs-results-json` (`VsResults.cs`, Relay hosting phase 5) reads `{"email", "password", "eventId", "checkIntegration",
 "pull", "rawFile"}` from stdin only, signs in to the sync service, asks `RequestEventVolleystationIntegration` (when
