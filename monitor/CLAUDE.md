@@ -255,6 +255,43 @@ only what the file holds. `VsResultsPuller` (own thread, started with the other 
 - Tests: `python -m unittest monitor/test_vs_results.py` (set `VS_TEST_VSF` to an AES event's .vsf for the two end
   to end tests through the bridge).
 
+## Relay hosting: Synchronize data (phase 7)
+
+AES desktop's Network screen button **Synchronize Data** (`NetworkControl.btnSynchronizeData_Click`) pulls the event's
+registration data from AES (`RequestEventSync` 8704 -> `EventSyncAttached` 8720 / `EventSyncFailed` 8736 /
+`EventSyncDenied` 8737) and merges it into the open file with `SchedulerFile.UpdateWithSyncData`. `SyncDataRunner` (own
+thread) does it while hosting, on the dashboard's request. Contract: the dashboard's
+`docs/plans/relay-hosting-plan.md`, "Synchronize data".
+- **Stamps** on the `/hosting` answer: `syncDataRequestedAt`, `syncDataApplyRequestedAt`, `syncDataDiscardRequestedAt`
+  (`RelayHost.sync_data_*`). A stamp not yet handled is a new request; the ones there when hosting starts count as
+  handled (`SyncDataRunner.reset`). Apply and Discard act only on the preview that is waiting, and only a stamp later
+  than the `syncDataRequestedAt` that started it (`preview_request`; both the dashboard's clock, so a laptop clock that
+  is off doesn't matter) counts; an older one is ignored, though reported as handled. `at` and `expiresAt` are the
+  laptop's clock, for display and the 15-minute expiry only.
+- **Pull**: `bridge_sync_data` runs `AESBridge.exe --sync-data-json` (login on stdin, `AES_SESSION_LOCK` like a publish
+  or a VolleyStation pull) and the answer goes to `data/sync_answer.json` (players' names, officials' addresses: the
+  same personal data the .vsf holds; it never leaves the laptop). A hand-built event: `no_event_id`. No saved login:
+  `not_signed_in`. `sign_in_invalid` forgets the saved login, as the publisher does.
+- **Preview**: `--sync-preview current.vsf sync_answer.json` (nothing written). `up_to_date`: done, no version, never
+  asked (kept teams or divisions with nothing else changed included: the file already has them; the summary names
+  them). Changes with no `needsConfirm` (rosters, jersey numbers, team names, codes, clubs, other details): applied at
+  once. `needsConfirm` (the file changes and teams are added, kept, removed or moved, or divisions or event details
+  change): state `preview` until Apply, Discard or `SYNC_PREVIEW_MINUTES` (15) pass (`expired`).
+- **Apply**: under the host's `write_lock` (never racing a batch or a VolleyStation apply), `--sync-apply` re-runs the
+  merge on the working copy as it is then (saved, verified by reload, parse written), `VersionStore.apply_batch(...,
+  keep_version=True)` makes it a version (kind `batch`, change line `sync_label`: "Synchronized with AES: 3 jersey
+  numbers, 1 player added", counts only), `set_latest`, a snapshot. The answer file is deleted after an apply, a
+  discard, an expiry, a failure or an up-to-date result, and when hosting stops.
+- **Report**: `syncData` (`state` idle/pulling/preview/applying/done/failed, the three `*Handled` stamps, `at`,
+  `result`, `detail`, `version`, `needsConfirm`, `expiresAt`, `summary` as the bridge printed it: team and division
+  names and counts, never a player's name). Capability `sync_data`.
+- `python aes_monitor.py --sync-probe <file.vsf> [--keep]`: read-only check against a real event: a copy of the file
+  in a temporary folder, the AES login typed and kept in memory, pull, preview on the copy, the answer's section
+  counts and fields per row, the summary and timings. Nothing written to the file, nothing published or applied; the
+  temporary folder (with the answer) is deleted unless `--keep`.
+- Tests: `python -m unittest monitor/test_sync_data.py` (set `SYNC_TEST_VSF` to an AES event's .vsf with pools for the
+  end to end tests through the bridge; their answers are made from the file with bridge `--sync-answer`, then edited).
+
 ## AESBridge Invocation
 
 ```python
@@ -381,8 +418,8 @@ outbox commands before it lets a director queue a correction. See
 `docs/DASHBOARD_OUTBOX_API.md`.
 
 Also includes `capabilities` (the `CAPABILITIES` tuple, currently
-`["finish_ranks_clear"]`): outbox command forms this build supports beyond the
-originals, which the dashboard checks before sending them. Add to it when a new
+`finish_ranks_clear`, `match_move`, `score_clear`, `reseed`, `vs_results`, `sync_data`): outbox command forms (and hosting features such as
+`vs_results`, `sync_data`) this build supports beyond the originals, which the dashboard checks before offering them. Add to it when a new
 command form lands; the startup banner prints it under `Supports:`.
 
 `push_snapshot` also takes optional `now` / `gold_spots_map` (so the main loop

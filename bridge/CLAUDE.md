@@ -39,7 +39,36 @@ AESBridge.exe --publish-json                        # Relay Sync: sign-in check 
 AESBridge.exe --vs-results-json                     # Relay Sync: VolleyStation finished results; JSON on stdin, one JSON line out
 AESBridge.exe --vs-results-file <raw.json>          # tests: the same line from a recorded server answer
 AESBridge.exe --score-times <file.vsf>              # checks: each match's id and LastScoreDateTimeEntered, one JSON line each
+AESBridge.exe --sync-data-json                      # Relay Sync: pull AES registration data (RequestEventSync); JSON on stdin
+AESBridge.exe --sync-preview <working.vsf> <answer.json>                    # Relay Sync: AES's merge on the file, summary only
+AESBridge.exe --sync-apply <working.vsf> <answer.json> <out.vsf> [<out.json>]  # Relay Sync: the merge, saved and verified
+AESBridge.exe --sync-answer <file.vsf> <answer.json> [--hand-team <out.vsf>]  # tests: the answer AES would send for this file
 ```
+`--sync-data-json` (`SyncData.cs`, Relay hosting phase 7: AES desktop's Synchronize Data) reads `{"email", "password",
+"eventId", "answerFile"}` from stdin only, signs in, sends `RequestEventSync` (8704) and waits up to 90 s for
+`EventSyncAttached` (8720; `EventSyncFailed` 8736 = `sync_failed`, `EventSyncDenied` 8737 = `sync_denied`). The answer
+(`object[]`: [0] the event `string[]`, [1..9] `string[][]`: divisions, clubs, teams, users, team entries, event users,
+roster entries, conflicts, images) goes to `answerFile` as JSON, nulls kept. One line out, never the credentials or a
+name: `{"ok", "result": "answer"|sign_in_invalid|sign_in_failed|sync_denied|sync_failed|bad_answer|bad_command|
+connection_closed|no_answer|connect_failed|version_refused|bad_input|error, "counts": {section: rows}, "bytes",
+"seconds", "detail"}`.
+`--sync-preview` / `--sync-apply` load the file, then put back into the answer every team entry already in a pool or
+bracket (a `Play.TeamAssignment.DivisionTeamAssignment`; not hand-added) that the answer drops or moves to another
+division, with its current division (and, for a dropped team, its roster entries; AES's own removal guards then keep its
+team, club and users; a team re-entered online under a new entry id is kept under its old id with the new entry's
+roster), and every division it drops that has rounds or a kept team; then call AES's `SchedulerFile.UpdateWithSyncData`
+(AES desktop would remove such a team silently: `RemoveTeam(ta, force)`, leaving the pool pointing at a team the
+division no longer has, and re-adding a moved one without its seed). Divisions, clubs, teams, team entries, roster
+entries, users, event users, conflicts and images are compared by AES id before and after; no match or play slot may
+change (`HostBatch.Snapshot`, display text aside). One line: `{"ok", "result": "changes"|"up_to_date", "needsConfirm",
+"summary": {jerseyNumbers, playersAdded, playersRemoved: [{team, count}], teamsChanged: [{team, was, changes}],
+teamsAdded: [{team, division}], teamsKept: [{team, division, reason: dropped|moved, play}], divisions: {added, changed},
+eventChanged, teamsRemoved, teamsMoved, divisionsKept, otherChanges}, "format", "supported"}` or `{"ok": false, "reason":
+bad_answer|refused_format|load_failed|rejected|verify_failed|error, "error"}`. Players only in the player counts (staff
+changes are `otherChanges`). `needsConfirm`: the file changes and `teamsAdded`, `teamsKept`, `divisions`,
+`eventChanged`, `teamsRemoved`, `teamsMoved` or `divisionsKept` has anything; kept teams alone are `up_to_date`, not
+asked. `--sync-apply` writes nothing for `up_to_date`; otherwise saves, reloads (must equal the
+merged model), writes the parse to `<out.json>` like `--vsf`, and deletes both outputs on any failure. No network.
 `--vs-results-json` (`VsResults.cs`, Relay hosting phase 5) reads `{"email", "password", "eventId", "checkIntegration",
 "pull", "rawFile"}` from stdin only, signs in to the sync service, asks `RequestEventVolleystationIntegration` (when
 `checkIntegration`), sends `GetVolleyStationMatchResults`, and reads the answer with AES's own Newtonsoft and
@@ -121,7 +150,9 @@ subprocess capture, which would corrupt it).
 | VsfEditTool.cs | Test modes that save a .vsf through AES's own code (`--roundtrip`, `--edit`, `--ids`) |
 | ReseedFeed.cs | The parse's `reseeds[]` (Relay hosting phase 4b): each round with reseeds from AES's own model |
 | HostBatch.cs | Headless host-loop spike (`--host-batch`, `--plays`) and the shared format check |
-| Publish.cs | `--publish` (by hand, sign-in typed at the console) and `--publish-json` (Relay Sync, login on stdin): AES's own `NetConnection`, `AuthenticationCommit`, `PostEvent`. The only modes that open a network connection |
+| Publish.cs | `--publish` (by hand, sign-in typed at the console) and `--publish-json` (Relay Sync, login on stdin): AES's own `NetConnection`, `AuthenticationCommit`, `PostEvent` |
+| VsResults.cs | `--vs-results-json` (VolleyStation finished results, phase 5) |
+| SyncData.cs | `--sync-data-json` (pull AES registration data), `--sync-preview` / `--sync-apply` (AES's `UpdateWithSyncData`, scheduled teams kept), `--sync-answer` (tests). With Publish.cs and VsResults.cs, the only modes that open a network connection |
 | AESBridge.csproj | .NET 4.8 x86 project |
 | EventScheduler.exe | AES dependency — required at build and runtime |
 | bin/Release/net48/AESBridge.exe | Compiled output |

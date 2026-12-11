@@ -626,7 +626,7 @@ static class HostBatch
     // ── state snapshot ─────────────────────────────────────────────────────
 
     // Every match and play slot as key -> value: data, plus the text AES displays for it.
-    static Dictionary<string, string> Snapshot(SchedulerFile sf)
+    internal static Dictionary<string, string> Snapshot(SchedulerFile sf)
     {
         var s = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (Match m in sf.Event.Matches)
