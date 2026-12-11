@@ -145,7 +145,7 @@ REMOTE_FINISH_DATA       = '33282'   # pool finish ranks set/cleared
 #   score_clear: score_correction with "clear": true (the result removed), applied while hosting a .vsf only.
 #   reseed: one tier of a round's reseed, applied whole while hosting a .vsf (Relay hosting phase 4b; AES has no live
 #           message for one either).
-CAPABILITIES = ('finish_ranks_clear', 'match_move', 'score_clear', 'reseed', 'vs_results')
+CAPABILITIES = ('finish_ranks_clear', 'match_move', 'score_clear', 'reseed', 'vs_results', 'sync_data')
 
 OUTCOMES = {
     '0': 'Undecided', '1': 'FirstTeamWon', '2': 'SecondTeamWon',
@@ -1549,6 +1549,11 @@ def _client_label():
     return re.sub(r'[^\w .+-]', '', BUILD_LABEL)[:40] or None
 
 
+def _stamp(value):
+    """A request stamp from the /hosting answer: a non-empty string, else None."""
+    return value if isinstance(value, str) and value else None
+
+
 class RelayHost:
     """Watches the folder and the Host in Relay switch on its own thread. `hosting` is set while Relay
     Sync hosts the file; the AES loop in monitor() disconnects and waits while it is set."""
@@ -1573,6 +1578,11 @@ class RelayHost:
         self.publish_now_requested = None
         self.publisher = None         # RelayPublisher, set by monitor(); adds its state to the report
         self.vs_puller = None         # VsResultsPuller (phase 5), set by monitor(); adds its state to the report
+        self.sync_runner = None       # SyncDataRunner (phase 7), set by monitor(); adds its state to the report
+        # Phase 7, Synchronize data: the three request stamps from the /hosting answer (ISO strings or None).
+        self.sync_data_requested = None
+        self.sync_data_apply_requested = None
+        self.sync_data_discard_requested = None
         # The latest version, kept in data/ while hosting: a copy of the store's newest version (phase 3). It is what
         # gets published and what is written next to the dropped file as '(Relay latest).vsf' when hosting stops.
         self.latest_path = os.path.join(DATA_DIR, 'relay_latest.vsf')
@@ -1677,6 +1687,8 @@ class RelayHost:
         report.update(self.version_fields() if state == 'hosting' else VersionStore.empty_fields())
         report.update(self.vs_puller.report_fields() if self.vs_puller and state == 'hosting'
                       else VsResultsPuller.empty_fields())
+        report.update(self.sync_runner.report_fields() if self.sync_runner and state == 'hosting'
+                      else SyncDataRunner.empty_fields())
         return report
 
     # ── versions (phase 3) ──
@@ -1838,7 +1850,11 @@ class RelayHost:
             {'choice': cc['choice'], 'requestedAt': cc['requestedAt']}
             if isinstance(cc, dict) and cc.get('choice') in ('keep', 'file') and isinstance(cc.get('requestedAt'), str)
             else None)
-        changed =switch_on != self.switch_on or event_key != self.event_key
+        # Phase 7: Synchronize data, Apply and Discard, each a stamp (a new stamp is a new request).
+        self.sync_data_requested = _stamp(answer.get('syncDataRequestedAt'))
+        self.sync_data_apply_requested = _stamp(answer.get('syncDataApplyRequestedAt'))
+        self.sync_data_discard_requested = _stamp(answer.get('syncDataDiscardRequestedAt'))
+        changed = switch_on != self.switch_on or event_key != self.event_key
         self.switch_on, self.event_key = switch_on, event_key
         return changed
 
@@ -2741,6 +2757,341 @@ class VsResultsPuller:
             self._set(last_error='; '.join(errors)[:200] if errors else None)
 
 
+# ── Relay hosting: Synchronize data (phase 7) ─────────────────────────────────
+# AES desktop's Network screen has a Synchronize Data button: it pulls the event's registration data from AES (rosters
+# and jersey numbers, team names, clubs, divisions; RequestEventSync) and merges it into the open file
+# (SchedulerFile.UpdateWithSyncData). While Relay hosts, the dashboard's Synchronize data button does the same: it
+# stamps syncDataRequestedAt, which comes back on the /hosting answer. SyncDataRunner (own thread) then:
+#   1. pulls the answer with the saved AES login (AESBridge.exe --sync-data-json, login on stdin, AES_SESSION_LOCK)
+#      into data/sync_answer.json (personal data, as the .vsf has: it never leaves this laptop);
+#   2. previews AES's merge on the working copy (--sync-preview, nothing written). The bridge puts back every team
+#      already in a pool or bracket that the answer drops or moves, so the merge keeps it where it plays;
+#   3. nothing changed: "up_to_date", no version. Only rosters, names and clubs changed: applied at once. Teams
+#      added, kept, removed or moved, divisions or event details changed (needsConfirm; a kept team is always asked
+#      about, even when nothing else changes, and Apply then finds it up to date): it waits for Apply or Discard
+#      on the dashboard (syncDataApplyRequestedAt / syncDataDiscardRequestedAt; one older than the preview is
+#      ignored), at most SYNC_PREVIEW_MINUTES, then the answer expires;
+#   4. Apply re-runs the merge on the working copy as it is then (--sync-apply: saved, verified by reload), under the
+#      host's write_lock like a change batch, and keeps it as a version ("Synchronized with AES: 3 jersey numbers, 1
+#      player added"). The next publish puts it online.
+# The answer file is deleted after an apply, a discard, an expiry, a failure or "up to date". The report (syncData)
+# carries counts and team and division names only, never a player's name.
+
+SYNC_PREVIEW_MINUTES = 15
+SYNC_ANSWER_FILE = 'sync_answer.json'
+
+
+def bridge_sync_data(bridge_exe, request):
+    """Run AESBridge.exe --sync-data-json with `request` (holding the login) on stdin. Returns its result line.
+    Never logs the request. Holds AES_SESSION_LOCK, so it never overlaps a publish or a VolleyStation pull."""
+    with AES_SESSION_LOCK:
+        return _bridge_sync_data(bridge_exe, request)
+
+
+def _bridge_sync_data(bridge_exe, request):
+    try:
+        ensure_data_dir()
+        r = subprocess.run([bridge_exe, '--sync-data-json'], input=json.dumps(request).encode('utf-8'),
+                           capture_output=True, timeout=240, cwd=DATA_DIR)
+        lines = [l for l in r.stdout.decode('utf-8', 'replace').splitlines() if l.strip().startswith('{')]
+        if lines:
+            return json.loads(lines[-1])
+        return {'ok': False, 'result': 'error', 'detail': f'no answer from the bridge (exit {r.returncode})'}
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'result': 'no_answer', 'detail': 'the bridge timed out'}
+    except Exception as e:
+        return {'ok': False, 'result': 'error', 'detail': type(e).__name__}
+
+
+def sync_merge(bridge_exe, vsf, answer, out_vsf=None, out_json=None):
+    """AESBridge.exe --sync-preview (no outputs) or --sync-apply. Returns its result line."""
+    args = [bridge_exe, '--sync-preview', vsf, answer] if out_vsf is None else \
+        [bridge_exe, '--sync-apply', vsf, answer, out_vsf] + ([out_json] if out_json else [])
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=600)
+        lines = [l for l in r.stdout.decode('utf-8', 'replace').splitlines() if l.strip().startswith('{')]
+        if lines:
+            return json.loads(lines[-1])
+        return {'ok': False, 'reason': 'error', 'error': (r.stderr.decode('utf-8', 'replace').strip()
+                                                          or f'no result (exit {r.returncode})')[:200]}
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'reason': 'error', 'error': 'the bridge timed out'}
+    except Exception as e:
+        return {'ok': False, 'reason': 'error', 'error': f'bridge: {type(e).__name__}: {e}'}
+
+
+def _plural(n, one, many=None):
+    return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
+def sync_label(summary):
+    """'Synchronized with AES: 3 jersey numbers, 1 player added': counts only, never a name."""
+    s = summary or {}
+    total = lambda key: sum(int(x.get('count') or 0) for x in s.get(key) or [])
+    parts = []
+    if total('jerseyNumbers'):
+        parts.append(_plural(total('jerseyNumbers'), 'jersey number'))
+    if total('playersAdded'):
+        parts.append(_plural(total('playersAdded'), 'player') + ' added')
+    if total('playersRemoved'):
+        parts.append(_plural(total('playersRemoved'), 'player') + ' removed')
+    for key, word in (('teamsChanged', 'changed'), ('teamsAdded', 'added'), ('teamsKept', 'kept'),
+                      ('teamsRemoved', 'removed'), ('teamsMoved', 'moved to another division')):
+        if s.get(key):
+            parts.append(_plural(len(s[key]), 'team') + ' ' + word)
+    div = s.get('divisions') or {}
+    if div.get('added'):
+        parts.append(_plural(len(div['added']), 'division') + ' added')
+    if div.get('changed'):
+        parts.append(_plural(len(div['changed']), 'division') + ' changed')
+    event = s.get('eventChanged') or []
+    if event:
+        parts.append('event ' + ' and '.join('details' if e == 'other' else e for e in event) + ' changed')
+    if s.get('otherChanges'):
+        parts.append(_plural(int(s['otherChanges']), 'other change'))
+    return 'Synchronized with AES' + (': ' + ', '.join(parts) if parts else '')
+
+
+def _parse_iso(value):
+    try:
+        return datetime.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except (TypeError, ValueError):
+        return None
+
+
+def _stamp_not_before(stamp, at):
+    """True when request `stamp` (ISO) was made at or after `at` (datetime). An unreadable stamp counts as older."""
+    t = _parse_iso(stamp)
+    if t is None or at is None:
+        return False
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=datetime.timezone.utc)
+    return t >= at - datetime.timedelta(seconds=2)  # the dashboard's clock may be a little behind
+
+
+SYNC_FAILURES = ('not_signed_in', 'sign_in_invalid', 'sign_in_failed', 'sync_denied', 'sync_failed', 'no_answer',
+                 'connect_failed', 'version_refused')
+
+
+class SyncDataRunner:
+    """Synchronize data while hosting: the three request stamps, the pull, the preview and the apply. Its own thread:
+    a pull of a big event takes a while and must not hold up the report, a batch or a publish."""
+
+    def __init__(self, host, publisher, bridge_exe):
+        self.host = host
+        self.publisher = publisher
+        self.bridge_exe = bridge_exe
+        self.lock = threading.Lock()
+        self.hosting_key = None
+        self.reset()
+
+    def answer_path(self):
+        return os.path.join(DATA_DIR, SYNC_ANSWER_FILE)
+
+    def _drop_answer(self):
+        try:
+            os.remove(self.answer_path())
+        except FileNotFoundError:
+            pass
+
+    def reset(self):
+        """Per-hosting state; stamps already on the dashboard when hosting starts are old, not new."""
+        self._drop_answer()
+        with self.lock:
+            self.hosting_key = None
+            self.state = 'idle'
+            self.request_handled = self.host.sync_data_requested
+            self.apply_handled = self.host.sync_data_apply_requested
+            self.discard_handled = self.host.sync_data_discard_requested
+            self.at = None
+            self.result = None
+            self.detail = None
+            self.version = None
+            self.needs_confirm = False
+            self.expires_at = None
+            self.summary = None
+
+    @staticmethod
+    def empty_fields():
+        return {'syncData': None}
+
+    def report_fields(self):
+        with self.lock:
+            if self.hosting_key is None:
+                return {'syncData': None}
+            return {'syncData': {
+                'state': self.state,
+                'requestHandled': self.request_handled,
+                'applyHandled': self.apply_handled,
+                'discardHandled': self.discard_handled,
+                'at': _utc_iso_ms(self.at) if self.at else None,
+                'result': self.result,
+                'detail': self.detail,
+                'version': self.version,
+                'needsConfirm': self.needs_confirm,
+                'expiresAt': _utc_iso_ms(self.expires_at) if self.expires_at else None,
+                'summary': self.summary,
+            }}
+
+    def _set(self, **kw):
+        kw.setdefault('at', datetime.datetime.now(datetime.timezone.utc))
+        with self.lock:
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    def _finish(self, state, result, detail=None, **kw):
+        """A pull, preview or apply ended: the answer goes, no preview waits."""
+        self._drop_answer()
+        self._set(state=state, result=result, detail=detail, needs_confirm=False, expires_at=None, **kw)
+
+    def run(self, stop_event):
+        while not stop_event.is_set():
+            try:
+                self.step()
+            except Exception as e:
+                log(f"Synchronize data error: {type(e).__name__}: {e}")
+                self._finish('failed', 'error', type(e).__name__)
+            stop_event.wait(1)
+
+    def step(self, now=None):
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        hosted = self.host.hosted()
+        if not hosted:
+            if self.hosting_key is not None:
+                self.reset()
+            return
+        if self.hosting_key != hosted['path']:
+            self.reset()
+            self._set(hosting_key=hosted['path'], at=None)
+        host = self.host
+        # Apply and Discard act only on the preview that is waiting.
+        if host.sync_data_discard_requested and host.sync_data_discard_requested != self.discard_handled:
+            stamp = host.sync_data_discard_requested
+            self._set(discard_handled=stamp, at=self.at)
+            if self.state == 'preview' and _stamp_not_before(stamp, self.at):
+                log("Synchronize data: discarded on the dashboard; nothing changed.")
+                self._finish('done', 'discarded', summary=self.summary)
+        if host.sync_data_apply_requested and host.sync_data_apply_requested != self.apply_handled:
+            stamp = host.sync_data_apply_requested
+            self._set(apply_handled=stamp, at=self.at)
+            if self.state == 'preview' and _stamp_not_before(stamp, self.at):
+                self.apply(hosted)
+            else:
+                log("Synchronize data: an Apply with no preview waiting (or older than it) was ignored.")
+        if self.state == 'preview' and self.expires_at and now >= self.expires_at:
+            log(f"Synchronize data: the preview expired after {SYNC_PREVIEW_MINUTES} minutes; press Synchronize data "
+                "again.")
+            self._finish('done', 'expired', summary=self.summary)
+        if host.sync_data_requested and host.sync_data_requested != self.request_handled:
+            self._set(request_handled=host.sync_data_requested, at=self.at)
+            self.sync(hosted)
+
+    def sync(self, hosted):
+        """Pull, preview, and apply at once when nothing needs the director's OK."""
+        ev = (hosted.get('data') or {}).get('event', {})
+        event_id = ev.get('eventId')
+        if not isinstance(event_id, int) or isinstance(event_id, bool) or event_id <= 0 or ev.get('manualAddition'):
+            log("Synchronize data: a hand-built event has no AES registration to pull.")
+            self._finish('failed', 'no_event_id', summary=None, version=None)
+            return
+        if self.host.conflict:
+            self._finish('failed', 'error', 'the dropped file is in conflict; choose on the dashboard first',
+                         summary=None, version=None)
+            return
+        login = load_aes_login()
+        if not login:
+            self.publisher._set(signed_in=False)
+            self._finish('failed', 'not_signed_in', summary=None, version=None)
+            log("Synchronize data: not signed in to AES. Sign in at this window (S).")
+            return
+        self._drop_answer()
+        self._set(state='pulling', result=None, detail=None, summary=None, version=None, needs_confirm=False,
+                  expires_at=None)
+        log("Synchronize data: pulling the event's registration data from AES ...")
+        result = bridge_sync_data(self.bridge_exe, {'email': login[0], 'password': login[1], 'eventId': event_id,
+                                                    'answerFile': self.answer_path()})
+        login = None
+        word = result.get('result') or 'error'
+        if word != 'answer':
+            detail = result.get('detail')
+            if word == 'sign_in_invalid':
+                forget_aes_login()
+                self.publisher._set(signed_in=False)
+                if self.publisher.signin:
+                    self.publisher.signin.skipped = False
+            if word not in SYNC_FAILURES:
+                detail, word = (word + (': ' + detail if detail else '')), 'error'
+            log(f"Synchronize data: pull failed ({word}{': ' + detail if detail else ''}).")
+            self._finish('failed', word, (detail or '')[:200] or None)
+            return
+        counts = result.get('counts') or {}
+        log(f"Synchronize data: AES answered in {result.get('seconds')} s ({counts.get('teams', '?')} teams, "
+            f"{counts.get('rosterEntries', '?')} roster entries); previewing ...")
+        preview = sync_merge(self.bridge_exe, self.host.store.latest_path(), self.answer_path())
+        if not preview.get('ok'):
+            self._merge_failed('preview', preview)
+            return
+        summary = preview.get('summary')
+        if preview.get('result') == 'up_to_date' and not preview.get('needsConfirm'):
+            log("Synchronize data: already up to date; nothing changed.")
+            self._finish('done', 'up_to_date', summary=summary)
+            return
+        if not preview.get('needsConfirm'):
+            self.apply(hosted)
+            return
+        now = datetime.datetime.now(datetime.timezone.utc)
+        self._set(state='preview', result='preview', detail=None, summary=summary, needs_confirm=True,
+                  expires_at=now + datetime.timedelta(minutes=SYNC_PREVIEW_MINUTES), at=now)
+        log(f"Synchronize data: {sync_label(summary)[len('Synchronized with AES: '):]} - waiting for Apply or Discard "
+            f"on the dashboard ({SYNC_PREVIEW_MINUTES} minutes)." + self._kept_note(summary))
+
+    @staticmethod
+    def _kept_note(summary):
+        kept = (summary or {}).get('teamsKept') or []
+        return ''.join(f" {k.get('team')}: {'dropped' if k.get('reason') == 'dropped' else 'moved to another division'} "
+                       f"online, kept because it's in {k.get('play')}." for k in kept)
+
+    def _merge_failed(self, what, res):
+        reason = res.get('reason') or 'error'
+        word = reason if reason in ('rejected',) else 'error'
+        detail = f"{reason}: {res.get('error')}" if word == 'error' else res.get('error')
+        log(f"Synchronize data: the {what} failed ({reason}: {res.get('error')}). Nothing changed.")
+        self._finish('failed', word, (detail or '')[:200] or None)
+
+    def apply(self, hosted):
+        """Re-run the merge on the working copy as it is now, under the write lock (never racing a batch), save it as
+        a version and feed the dashboard."""
+        host = self.host
+        self._set(state='applying', detail=None)
+        with host.write_lock:
+            if not host.hosted() or host.conflict:
+                self._finish('failed', 'error', 'not hosting, or the dropped file is in conflict')
+                return
+            out_vsf = os.path.join(DATA_DIR, 'sync_out.vsf')
+            out_json = os.path.join(DATA_DIR, 'sync_out.json')
+            res = sync_merge(self.bridge_exe, host.store.latest_path(), self.answer_path(), out_vsf, out_json)
+            if not res.get('ok'):
+                self._merge_failed('apply', res)
+                return
+            summary = res.get('summary')
+            if res.get('result') == 'up_to_date':
+                log("Synchronize data: already up to date; nothing changed." + self._kept_note(summary))
+                self._finish('done', 'up_to_date', summary=summary)
+                return
+            try:
+                with open(out_json, 'r', encoding='utf-8-sig') as f:
+                    data = json.load(f)
+            except Exception as e:
+                self._finish('failed', 'error', f'parse output: {type(e).__name__}')
+                return
+            label = sync_label(summary)
+            entry = host.store.apply_batch(out_vsf, [label], [], True, data=data)
+            host.set_latest(data)
+            log(f"Synchronize data: version {entry['number']}: {label}." + self._kept_note(summary))
+            self._finish('done', 'applied', summary=summary, version=entry['number'])
+        host.push_latest(sync=True)
+
+
 # ── Relay hosting: AES sign-in and publishing (phase 2) ────────────────────────
 # While hosting, Relay Sync publishes the hosted file to AES's results site the way AES desktop's "Auto Update"
 # does: every N minutes (the director's setting on the dashboard, 3-60, default 3) whether or not anything changed,
@@ -3314,7 +3665,10 @@ def monitor(cfg):
         batcher = RelayBatcher(relay_host, bridge_exe, outbox_poll_interval)
         vs_puller = VsResultsPuller(relay_host, publisher, bridge_exe)
         relay_host.vs_puller = vs_puller
+        sync_runner = SyncDataRunner(relay_host, publisher, bridge_exe)
+        relay_host.sync_runner = sync_runner
         stop_hosting_threads = threading.Event()
+        threading.Thread(target=sync_runner.run, args=(stop_hosting_threads,), daemon=True).start()
         threading.Thread(target=vs_puller.run, args=(stop_hosting_threads,), daemon=True).start()
         threading.Thread(target=batcher.run, args=(stop_hosting_threads,), daemon=True).start()
         threading.Thread(target=relay_host.run, args=(stop_hosting_threads,), daemon=True).start()
@@ -3691,9 +4045,95 @@ def vs_probe(argv):
     return 0
 
 
+def sync_probe(argv):
+    """Read-only check of Synchronize data on a real event (relay-hosting-plan.md phase 7, "To confirm"):
+        python aes_monitor.py --sync-probe <event.vsf> [--keep]
+    Copies the .vsf to a temporary folder (the file itself is never opened for writing), asks for the AES login at this
+    console (kept in memory only, never saved or logged), pulls the event's registration data from AES
+    (RequestEventSync), runs the merge preview on the copy and prints the summary and the timings. Publishes nothing
+    and applies nothing. The temporary folder (with the pulled answer: players' names and officials' addresses) is
+    deleted at the end unless --keep is given."""
+    global DATA_DIR
+    import tempfile
+    args = list(argv)
+    keep = '--keep' in args
+    args = [a for a in args if a != '--keep']
+    if len(args) != 1 or not os.path.isfile(args[0]):
+        print("Usage: --sync-probe <event.vsf> [--keep]")
+        return 2
+    path = args[0]
+    bridge_exe, _ = resolve_bridge('')
+    if not bridge_exe:
+        print("AESBridge.exe not found.")
+        return 1
+    folder = tempfile.mkdtemp(prefix='relay_sync_probe_')
+    DATA_DIR = folder  # the bridge's outputs and AES's errors.log go here, apart from any hosting
+    try:
+        copy_path = os.path.join(folder, 'event_copy.vsf')
+        shutil.copyfile(path, copy_path)
+        result, data = load_vsf(copy_path, bridge_exe)
+        if not result.get('ok') or not data:
+            print(f"Can't read the file: {result.get('reason')} {result.get('error') or ''}")
+            return 1
+        ev = data.get('event', {})
+        event_id = ev.get('eventId')
+        print(f"Event: {ev.get('name')} (AES event {event_id}), {len(data.get('matches', []))} matches, "
+              f"{len(data.get('pools', []))} pools, {len(data.get('brackets', []))} brackets.")
+        if not isinstance(event_id, int) or event_id <= 0 or ev.get('manualAddition'):
+            print("A hand-built event has no AES registration to pull (no_event_id).")
+            return 1
+        print("AES sign-in for this check only: kept in memory while it runs, never saved. Nothing is published or "
+              "applied.")
+        _enable_vt()
+        email = input("  AES email: ").strip()
+        password = getpass.getpass("  AES password: ")
+        _erase_lines(2)
+        if not email or not password:
+            return 1
+        answer = os.path.join(folder, SYNC_ANSWER_FILE)
+        started = time.time()
+        res = bridge_sync_data(bridge_exe, {'email': email, 'password': password, 'eventId': event_id,
+                                            'answerFile': answer})
+        email = password = None
+        print(f"\nPull: {res.get('result')}{': ' + res['detail'] if res.get('detail') else ''} "
+              f"in {time.time() - started:.1f} s (AES answered in {res.get('seconds')} s), "
+              f"{res.get('bytes', 0):,} bytes of JSON")
+        if res.get('result') != 'answer':
+            return 1
+        print("  sections: " + ', '.join(f"{k} {v}" for k, v in (res.get('counts') or {}).items()))
+        try:
+            with open(answer, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            names = ['event', 'divisions', 'clubs', 'teams', 'users', 'teamEntries', 'eventUsers', 'rosterEntries',
+                     'conflicts', 'images']
+            expected = [10, 5, 8, 7, 15, 3, 3, 5, 5, 5]
+            widths = [{len(raw[0])}] + [sorted({len(r) for r in sec}) for sec in raw[1:]]
+            print(f"  answer: {len(raw)} sections; fields per row (AES's UpdateWithSyncData reads at least): " +
+                  ', '.join(f"{n} {sorted(w) if w else '-'} ({e})" for n, w, e in zip(names, widths, expected)))
+        except Exception as e:
+            print(f"  answer: can't read it back ({type(e).__name__})")
+        started = time.time()
+        preview = sync_merge(bridge_exe, copy_path, answer)
+        print(f"\nPreview: {preview.get('result') or preview.get('reason')}"
+              f"{': ' + str(preview.get('error')) if preview.get('error') else ''} in {time.time() - started:.1f} s"
+              f"{', needs the director: Apply or Discard' if preview.get('needsConfirm') else ''}")
+        summary = preview.get('summary')
+        if summary:
+            print(f"  {sync_label(summary)}")
+            print(json.dumps(summary, indent=1))
+        return 0 if preview.get('ok') else 1
+    finally:
+        if keep:
+            print(f"\nKept {folder} (the pulled answer has personal data: delete it when done).")
+        else:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == '--vs-probe':
         sys.exit(vs_probe(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == '--sync-probe':
+        sys.exit(sync_probe(sys.argv[2:]))
     cfg = load_config()
     _disable_quick_edit()
     monitor(cfg)

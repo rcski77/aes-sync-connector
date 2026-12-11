@@ -129,7 +129,9 @@ The monitor posts to two endpoints. Auth: `Authorization: Bearer <ingest_key>`.
 **Relay hosting (read-only).** With the event's Host in Relay switch on and exactly one `.vsf` of that event
 next to the config file, Relay Sync runs without AES: it parses the file through the bridge (`--vsf`) and posts
 snapshots from it instead of connecting to the Scheduler. Turning the switch off or removing the file goes back
-to the AES sync. See `monitor/CLAUDE.md`, "Relay hosting".
+to the AES sync. While hosting it also publishes to AES's results site, applies the dashboard's changes as versions,
+pulls VolleyStation's finished results and runs AES's Synchronize Data (rosters and jersey numbers from AES
+registration). See `monitor/CLAUDE.md`, "Relay hosting".
 
 See `CLAUDE.md` for full payload schemas.
 

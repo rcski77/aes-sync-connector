@@ -51,6 +51,16 @@ Running without AES Scheduler (Host in Relay)
   (what AES Scheduler's Sync Scores does), so they reach AES's results site with
   the next publish. Only new or changed results are taken.
 
+  Synchronize data: when a club fixes a jersey number or roster in AES
+  registration during the event, press Synchronize data on the Host in Relay
+  card (what AES Scheduler's Synchronize Data button does). Relay Sync pulls the
+  registration data with your AES sign-in and applies roster, name and club
+  changes to its copy as a new version; the next publish puts them online. If
+  teams were added, dropped or moved, or divisions or event details changed, the
+  card shows what would change and waits for Apply or Discard (15 minutes). A
+  team already in a pool or bracket is never removed or moved by a sync: the
+  card names it so you can deal with it.
+
 Leave the "app" and "data" folders alone. They hold the files Relay Sync needs
 and the working files it creates the first time it runs.
 

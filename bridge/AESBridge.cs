@@ -65,6 +65,15 @@ class AESBridge
                 return VsResults.RunFile(args.Skip(1).ToArray());
             if (args.Length >= 1 && args[0] == "--score-times")
                 return VsResults.RunScoreTimes(args.Skip(1).ToArray());
+            // Synchronize data while hosting (SyncData.cs, phase 7): pull AES registration data, preview and apply AES's merge.
+            if (args.Length >= 1 && args[0] == "--sync-data-json")
+                return SyncData.RunJson(args.Skip(1).ToArray());
+            if (args.Length >= 1 && args[0] == "--sync-preview")
+                return SyncData.RunPreview(args.Skip(1).ToArray());
+            if (args.Length >= 1 && args[0] == "--sync-apply")
+                return SyncData.RunApply(args.Skip(1).ToArray());
+            if (args.Length >= 1 && args[0] == "--sync-answer")
+                return SyncData.RunAnswer(args.Skip(1).ToArray());
 
             // --host-batch / --plays: headless host-loop spike (HostBatch.cs). Never touches the network.
             if (args.Length >= 1 && args[0] == "--host-batch")

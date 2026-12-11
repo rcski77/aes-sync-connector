@@ -386,7 +386,8 @@ Full tournament state — dashboard upserts everything and deletes absences.
                              // it, not flip it to false — treat staleness of the whole
                              // snapshot (not just this field) as the "connector is gone"
                              // signal.
-  "capabilities": ["finish_ranks_clear"],  // outbox command forms this build supports beyond
+  "capabilities": ["finish_ranks_clear", "match_move", "score_clear", "reseed", "vs_results", "sync_data"],
+                             // outbox command forms and hosting features this build supports beyond
                              // the originals (CAPABILITIES in aes_monitor.py); the dashboard
                              // only sends those to connectors that list them. Absent = older build.
   "snapshotTime": "2025-06-28T17:00:00.000Z",  // ms precision, same clock as /pool observedAt
@@ -545,7 +546,10 @@ and every 3 minutes. It reports its state every 10 s to `POST {endpoint}/hosting
 minutes and on Publish now, with the AES login saved on the laptop (DPAPI), reads it back from AES's public API,
 and stops on another publisher; see monitor/CLAUDE.md. Phase 3 applies the dashboard's scores and finishes to Relay's
 own copy as change batches (bridge `--host-apply`), with versions in `data/versions/`; phase 4 adds court moves
-(`match_move`). The file never reaches Relay's servers. `*.vsf` is gitignored: never commit one (club contacts, officials' records).
+(`match_move`); phase 5 pulls VolleyStation's finished results (bridge `--vs-results-json`); phase 7 is AES desktop's
+Synchronize Data (bridge `--sync-data-json`, `--sync-preview`, `--sync-apply`: rosters, jersey numbers, team names
+from AES registration, merged by AES's own `UpdateWithSyncData`, teams already in a pool or bracket never removed).
+The file never reaches Relay's servers. `*.vsf` is gitignored: never commit one (club contacts, officials' records).
 
 ## Dashboard Outbox API (score write-back)
 
