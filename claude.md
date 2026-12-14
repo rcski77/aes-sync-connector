@@ -319,7 +319,8 @@ the monitor transforms it into the ingest API payload shape before POSTing.
       },
       "topSource":    { ...recursive },
       "bottomSource": { ...recursive }
-    }]
+    }],
+    "matches": [{ "matchId", "lines", "a", "b" }]  // every Bracket.Matches entry; see the ingest bracket below
   }]
 }
 ```
@@ -462,6 +463,15 @@ Full tournament state — dashboard upserts everything and deletes absences.
                                       // (a Reversed root on the same semifinals, or bare matches like 5th place).
                                       // Dashboard uses them only for labels ("Match 10") + scoring format, never
                                       // to wire sources; [] when the bracket has only a final
+    "matches": [                      // EVERY match in Bracket.Matches (final's tree, reversed 3rd-place root, bare
+                                      // consolation matches, crossovers, if-necessary match), for ranking finishes
+                                      // the way AES's Bracket.SuggestedFinishOrder does (dashboard ingest-api.md,
+                                      // "Snapshot - Bracket Line Match Fields"; Relay ranks structurally only when
+                                      // every match is here with two non-null sides)
+      { "matchId": -50533, "lines": [4, 2],   // [FirstTeamNumber, SecondTeamNumber] as stored: 0-based, own order
+        "a": { "loserOf": -50529 },           // ReseedFeed.Side: {"slot": n} | {"winnerOf": id} | {"loserOf": id} | null
+        "b": { "loserOf": -50532 } }
+    ],
     "playId": -50054,                 // Bracket PlayID (bridge bracketId) — same value its matches carry
     "teams": [                        // Play.Teams order; blank slots skipped, seed suffix stripped
       { "name": "Forest Hills Eastern", "finishRank": null,  // null until staff finalize in Scheduler

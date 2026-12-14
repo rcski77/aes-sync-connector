@@ -229,7 +229,8 @@ static class ReseedFeed
             $"\"decided\": {B(m.TypeOfOutcome != Match.OutcomeType.Undecided)}}}")) + "]";
     }
 
-    static string Side(Match.CompetingTeamType type, int number, Match source)
+    // Also the bracket snapshot's matches[] sides (AESBridge.BracketMatchesJson).
+    internal static string Side(Match.CompetingTeamType type, int number, Match source)
     {
         switch (type)
         {

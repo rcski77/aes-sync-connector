@@ -1068,6 +1068,9 @@ def _bracket_payload(b):
         # AES's other roots (Roots[1..]): 3rd-place / consolation matches. The dashboard uses them only for
         # labels ("Match 10") and scoring format, never to wire sources.
         'consolationRoots': [p for p in (_bracket_node_payload(r) for r in roots[1:] if r.get('match')) if p],
+        # Every match's two bracket lines and sides, for ranking finishes the way AES does
+        # (dashboard docs/reference/ingest-api.md, "Snapshot - Bracket Line Match Fields").
+        'matches':          b.get('matches') or [],
         # Standings for the dashboard's finalize cards: finishRank stays null
         # until staff finalize the bracket in Scheduler (docs/BRACKET_STANDINGS_PUSH.md).
         'playId':           b.get('bracketId'),
