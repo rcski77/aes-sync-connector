@@ -892,6 +892,7 @@ class AESBridge
         sb.Append($"\"matchCount\":   {bracket.Matches.Length}, ");
         sb.Append($"\"decided\":      {bracket.Matches.Count(m => m.TypeOfOutcome != Match.OutcomeType.Undecided)}, ");
         sb.Append($"\"roots\": {rootsJson}, ");
+        sb.Append($"\"matches\": {BracketMatchesJson(bracket)}, ");
 
         // Exploratory addition: the bracket's Play.TeamAssignment seed chain
         // (EntrySeed -> FinishRank -> ExitSeed). Play.Teams is public, no reflection needed.
@@ -905,6 +906,26 @@ class AESBridge
         sb.Append("]");
         sb.Append("}");
         return sb.ToString();
+    }
+
+    // Every match in Bracket.Matches (the final's tree, a reversed 3rd-place root, bare consolation matches,
+    // crossovers, an if-necessary match) with its two bracket lines as AES stores them (0-based, in order) and
+    // its two sides as the reseed feed writes them. Relay ranks bracket finishes from these the way
+    // Bracket.SuggestedFinishOrder does, and only when every match is here.
+    static string BracketMatchesJson(Bracket bracket)
+    {
+        var parts = new List<string>();
+        foreach (var m in bracket.Matches)
+        {
+            try
+            {
+                parts.Add($"{{\"matchId\": {m.MatchID}, \"lines\": [{m.FirstTeamNumber}, {m.SecondTeamNumber}], " +
+                    $"\"a\": {ReseedFeed.Side(m.FirstTypeOfCompetingTeam, m.FirstTeamNumber, m.FirstTeamSourceMatch)}, " +
+                    $"\"b\": {ReseedFeed.Side(m.SecondTypeOfCompetingTeam, m.SecondTeamNumber, m.SecondTeamSourceMatch)}}}");
+            }
+            catch { }
+        }
+        return "[" + string.Join(", ", parts) + "]";
     }
 
     // ── Team assignment (seed chain) ──────────────────────────────────────
